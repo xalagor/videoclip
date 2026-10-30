@@ -11,6 +11,7 @@ local logged_endpoint = false
 local function get_config()
     local config = {
         anytype_api_url = 'http://127.0.0.1:31009',
+        thaumcraft_url = 'http://127.0.0.1:31100/api/v1/capture/media',
         anytype_api_key = '',
         anytype_space_id = '',
         anytype_version = '2025-11-08',
@@ -121,6 +122,45 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
 
     local cfg = get_config()
     local endpoint, api_key, space_id = resolve_anytype_config(cfg)
+
+    -- Try Thaumcraft daemon Capture Ingestion API (default 127.0.0.1:31100) first
+    local thaumcraft_url = (cfg.thaumcraft_url and cfg.thaumcraft_url ~= '') and cfg.thaumcraft_url or "http://127.0.0.1:31100/api/v1/capture/media"
+    local clip_name = h.clean_forbidden_characters(
+        mp.get_property("media-title", "clip")
+    )
+    if not clip_name or clip_name == "" then
+        clip_name = "clip"
+    end
+
+    local daemon_cmd = {
+        p.curl_exe, "-s", "-S",
+        "-w", "\n%{http_code}",
+        "-X", "POST",
+        thaumcraft_url,
+        "-F", "file=@" .. file_path,
+        "-F", "caption=" .. clip_name,
+    }
+    if source_url and source_url ~= "" then
+        table.insert(daemon_cmd, "-F")
+        table.insert(daemon_cmd, "sourceMedia=" .. source_url)
+    end
+    if space_id and space_id ~= "" then
+        table.insert(daemon_cmd, "-F")
+        table.insert(daemon_cmd, "spaceId=" .. space_id)
+    end
+
+    msg.info("Attempting upload via Thaumcraft daemon: " .. thaumcraft_url)
+    h.notify("Uploading media via Thaumcraft daemon...", "info", 9999)
+    local ok_daemon, daemon_out, status_daemon = execute_request(daemon_cmd, thaumcraft_url, file_path, "thaumcraft media capture")
+    if ok_daemon and status_daemon == 200 then
+        local job_id = daemon_out:match('"jobId"%s*:%s*"([^"]+)"')
+        local object_id = daemon_out:match('"objectId"%s*:%s*"([^"]+)"')
+        msg.info(string.format("Thaumcraft capture completed: jobId=%s, objectId=%s", job_id or "unknown", object_id or "unknown"))
+        h.notify(string.format("Captured to Anytype via Thaumcraft! Object ID: %s", (object_id and object_id:sub(1, 16) or "created")), "info", 5)
+        cleanup_file(file_path)
+        return true
+    end
+    msg.info("Thaumcraft daemon capture endpoint not reachable or returned error; falling back to direct Anytype API v2.")
 
     -- Clean refusal if credentials are not configured
     if api_key == '' or space_id == '' then
