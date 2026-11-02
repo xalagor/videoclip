@@ -144,15 +144,22 @@ Add this line if you want to change the key that opens the script's menu:
 c script-binding videoclip/videoclip-menu-open
 ```
 
-#### Anytype Screenshot Bindings
+#### Anytype Screenshot & Annotation Bindings
 
-The script provides a `videoclip-screenshot` script-message that captures a screenshot and uploads it directly to Anytype:
+The script provides screenshot and annotation bindings that upload directly to Anytype:
 
 ```
 s       script-message videoclip-screenshot subtitles
 Shift+s script-message videoclip-screenshot video
 Ctrl+s  script-message videoclip-screenshot window
+Alt+c   script-binding videoclip/videoclip-annotate
 ```
+
+### uosc Integration & Annotation
+
+- **Compatibility**: Compatible with uosc v5.x (tested with v5.12.0) and falls back cleanly if uosc is not installed.
+- **Visual Styling**: Automatically adopts uosc font styling, dynamic scaling (`scale`, `scale_fullscreen`), color themes, and top-bar margins via `~~/script-opts/uosc.conf`.
+- **Draft Workflow**: `Alt+c` (or pressing `Alt+c` within the videoclip menu) invokes the uosc Menu API for draft capture metadata editing (title, notes, and Content From object linking).
 
 
 ## Usage
