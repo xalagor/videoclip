@@ -101,17 +101,18 @@ local function execute_request(args, endpoint, file_path, action_name)
     return true, body, status_code
 end
 
--- Upload media file and create a Bookmark in Anytype.
+-- Upload media file and create a Clip object in Anytype.
 -- delete_after controls whether file_path is removed upon successful completion (defaults to true).
 -- On any failure, the file is retained and its path reported in the error message.
-local function upload_to_anytype(file_path, source_url, content_from_id, delete_after)
+local function upload_to_anytype(file_path, source_url, content_from_id, delete_after, note, media_type, caption, attempt_id)
     if delete_after == nil then
         delete_after = true
     end
 
     msg.info(string.format(
-        "upload_to_anytype called: file_path=%s, source_url=%s, content_from_id=%s, delete_after=%s",
-        tostring(file_path), tostring(source_url), tostring(content_from_id), tostring(delete_after)
+        "upload_to_anytype called: file_path=%s, source_url=%s, content_from_id=%s, delete_after=%s, note=%s, media_type=%s, caption=%s, attempt_id=%s",
+        tostring(file_path), tostring(source_url), tostring(content_from_id), tostring(delete_after),
+        tostring(note), tostring(media_type), tostring(caption), tostring(attempt_id)
     ))
 
     if not file_path or file_path == "" then
@@ -123,14 +124,31 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
     local cfg = get_config()
     local endpoint, api_key, space_id = resolve_anytype_config(cfg)
 
-    -- Try Thaumcraft daemon Capture Ingestion API (default 127.0.0.1:31100) first
-    local thaumcraft_url = (cfg.thaumcraft_url and cfg.thaumcraft_url ~= '') and cfg.thaumcraft_url or "http://127.0.0.1:31100/api/v1/capture/media"
-    local clip_name = h.clean_forbidden_characters(
-        mp.get_property("media-title", "clip")
-    )
+    -- Resolve title / clip_name
+    local clip_name = caption
+    if not clip_name or clip_name == "" then
+        clip_name = h.clean_forbidden_characters(
+            mp.get_property("media-title", "clip")
+        )
+    end
     if not clip_name or clip_name == "" then
         clip_name = "clip"
     end
+
+    -- Infer media_type if not supplied
+    if not media_type or media_type == "" then
+        local lower = file_path:lower()
+        if lower:match("%.png$") or lower:match("%.jpg$") or lower:match("%.jpeg$") or lower:match("%.webp$") then
+            media_type = "image"
+        elseif lower:match("%.opus$") or lower:match("%.aac$") or lower:match("%.mp3$") or lower:match("%.flac$") or lower:match("%.wav$") then
+            media_type = "audio"
+        else
+            media_type = "video"
+        end
+    end
+
+    -- Try Thaumcraft daemon Capture Ingestion API (default 127.0.0.1:31100) first
+    local thaumcraft_url = (cfg.thaumcraft_url and cfg.thaumcraft_url ~= '') and cfg.thaumcraft_url or "http://127.0.0.1:31100/api/v1/capture/media"
 
     local daemon_cmd = {
         p.curl_exe, "-s", "-S",
@@ -139,10 +157,23 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
         thaumcraft_url,
         "-F", "file=@" .. file_path,
         "-F", "caption=" .. clip_name,
+        "-F", "mediaType=" .. media_type,
     }
     if source_url and source_url ~= "" then
         table.insert(daemon_cmd, "-F")
         table.insert(daemon_cmd, "sourceMedia=" .. source_url)
+    end
+    if content_from_id and content_from_id ~= "" then
+        table.insert(daemon_cmd, "-F")
+        table.insert(daemon_cmd, "contentFromId=" .. content_from_id)
+    end
+    if note and note ~= "" then
+        table.insert(daemon_cmd, "-F")
+        table.insert(daemon_cmd, "note=" .. note)
+    end
+    if attempt_id and attempt_id ~= "" then
+        table.insert(daemon_cmd, "-F")
+        table.insert(daemon_cmd, "attemptId=" .. attempt_id)
     end
     if space_id and space_id ~= "" then
         table.insert(daemon_cmd, "-F")
@@ -156,9 +187,16 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
         local job_id = daemon_out:match('"jobId"%s*:%s*"([^"]+)"')
         local object_id = daemon_out:match('"objectId"%s*:%s*"([^"]+)"')
         msg.info(string.format("Thaumcraft capture completed: jobId=%s, objectId=%s", job_id or "unknown", object_id or "unknown"))
+        local link = string.format("anytype://object?objectId=%s&spaceId=%s", object_id or "", space_id or "")
+        p.clipboard.copy(link)
         h.notify(string.format("Captured to Anytype via Thaumcraft! Object ID: %s", (object_id and object_id:sub(1, 16) or "created")), "info", 5)
-        cleanup_file(file_path)
-        return true
+        if delete_after then
+            local deleted, err = os.remove(file_path)
+            if not deleted then
+                msg.error("Failed to delete local file: " .. (err or ""))
+            end
+        end
+        return true, object_id, link
     end
     msg.info("Thaumcraft daemon capture endpoint not reachable or returned error; falling back to direct Anytype API v2.")
 
@@ -216,14 +254,8 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
 
     msg.info("Anytype file uploaded, file_id: " .. file_id)
 
-    -- Step 2: Create Bookmark object with v2 API
+    -- Step 2: Create Clip object with v2 API (NOT Bookmark!)
     local objects_url = string.format("%s/v2/spaces/%s/objects", endpoint, space_id)
-    local clip_name = h.clean_forbidden_characters(
-        mp.get_property("media-title", "clip")
-    )
-    if not clip_name or clip_name == "" then
-        clip_name = "clip"
-    end
 
     local properties = {}
     if source_url and source_url ~= "" then
@@ -232,12 +264,25 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
     if file_id then
         properties.files = { file_id }
     end
+    if content_from_id and content_from_id ~= "" then
+        properties.content_from = content_from_id
+    end
 
-    local obj_body = utils.format_json({
-        type = "Bookmark",
+    local markdown_body = ""
+    if note and note ~= "" then
+        markdown_body = "## Notes\n\n" .. note .. "\n\n"
+    end
+
+    local obj_body_table = {
+        type = "clip",
         name = clip_name,
         properties = properties,
-    })
+    }
+    if markdown_body ~= "" then
+        obj_body_table.markdown = markdown_body
+    end
+
+    local obj_body = utils.format_json(obj_body_table)
 
     local create_cmd = {
         p.curl_exe, "-s", "-S",
@@ -253,7 +298,7 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
     table.insert(create_cmd, "-d")
     table.insert(create_cmd, obj_body)
 
-    local ok_create, create_out, _ = execute_request(create_cmd, endpoint, file_path, "object creation")
+    local ok_create, create_out, status_create = execute_request(create_cmd, endpoint, file_path, "object creation")
     if not ok_create then
         return false
     end
@@ -261,15 +306,15 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
     local object_id = create_out:match('"id"%s*:%s*"([^"]+)"')
         or create_out:match('"object_id"%s*:%s*"([^"]+)"')
     if not object_id then
-        local err_msg = string.format("Anytype object creation failed: invalid response\nFile kept: %s", file_path)
-        msg.error(string.format("Anytype object creation invalid response: %s", create_out))
+        local err_msg = string.format("Anytype Clip creation failed: invalid response\nFile kept: %s", file_path)
+        msg.error(string.format("Anytype Clip creation invalid response: %s", create_out))
         h.notify_error(err_msg, "error", 6)
         return false
     end
 
-    msg.info("Anytype Bookmark object created, object_id: " .. object_id)
+    msg.info("Anytype Clip object created, object_id: " .. object_id)
 
-    -- Step 3: Patch object with Content From relation if provided
+    -- Step 3: Patch object with Content From relation if provided and not yet accepted in create
     if content_from_id and content_from_id ~= "" then
         local patch_url = string.format("%s/v2/spaces/%s/objects/%s", endpoint, space_id, object_id)
         local patch_body = utils.format_json({
@@ -278,6 +323,7 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
                     op = "set_properties",
                     set = {
                         content_from = content_from_id,
+                        bafyreicpilm7gqo5day5uthmntj5iesdu6ynk4zj54gxotimtwbmyds534 = content_from_id,
                     },
                 },
             },
@@ -301,7 +347,7 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
         if patch_r.status ~= 0 then
             msg.warn("Anytype object patch failed (content_from): " .. (patch_r.stderr or ""))
         else
-            msg.info("Anytype Bookmark patched with content_from: " .. content_from_id)
+            msg.info("Anytype Clip patched with content_from: " .. content_from_id)
         end
     end
 
@@ -325,6 +371,33 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
     return true, object_id, link
 end
 
+-- Search linkable Anytype objects for Content From
+local function search_sources(query, limit)
+    query = query or ""
+    limit = limit or 10
+    local thaumcraft_url = "http://127.0.0.1:31100/api/v1/capture/sources"
+    local encoded_query = query:gsub("([^%w%-%_%.%~])", function(c)
+        return string.format("%%%02X", string.byte(c))
+    end)
+    local search_url = string.format("%s?q=%s&limit=%d", thaumcraft_url, encoded_query, limit)
+
+    local cmd = {
+        p.curl_exe, "-s", "-S",
+        "-w", "\n%{http_code}",
+        "-X", "GET",
+        search_url,
+    }
+    local r = h.subprocess(cmd)
+    local body, status = parse_curl_output(r.stdout)
+    if status == 200 and body and body ~= "" then
+        local parsed = utils.parse_json(body)
+        if parsed and parsed.sources then
+            return parsed.sources
+        end
+    end
+    return {}
+end
+
 local function upload_current_file()
     local filepath = mp.get_property("path")
     if not filepath or filepath == "" then
@@ -341,9 +414,51 @@ local function upload_current_file()
     upload_to_anytype(filepath, nil, nil, false)
 end
 
-mp.add_key_binding("u", "anytype_upload", upload_current_file)
+if mp.add_key_binding then
+    mp.add_key_binding("u", "anytype_upload", upload_current_file)
+end
 
 anytype_upload.resolve_anytype_config = resolve_anytype_config
 anytype_upload.upload_to_anytype = upload_to_anytype
+anytype_upload.search_sources = search_sources
+anytype_upload.parse_curl_output = parse_curl_output
+
+anytype_upload.run_tests = function()
+    -- 1. Test parse_curl_output
+    local body, status = parse_curl_output('{"ok":true}\n200')
+    h.assert_equals(body, '{"ok":true}')
+    h.assert_equals(status, 200)
+
+    local body400, status400 = parse_curl_output('{"error":"bad request"}\n400')
+    h.assert_equals(body400, '{"error":"bad request"}')
+    h.assert_equals(status400, 400)
+
+    -- 2. Test search_sources with mocked subprocess
+    local old_sub = h.subprocess
+    h.subprocess = function(cmd)
+        return { status = 0, stdout = '{"sources":[{"id":"src_1","name":"Haderoth","type":"game"}]}\n200', stderr = '' }
+    end
+    local sources = search_sources("Haderoth")
+    h.assert_equals(#sources, 1)
+    h.assert_equals(sources[1].id, "src_1")
+    h.assert_equals(sources[1].name, "Haderoth")
+
+    -- 3. Test upload_to_anytype via Thaumcraft endpoint (mocked)
+    h.subprocess = function(cmd)
+        return { status = 0, stdout = '{"jobId":"job_1","objectId":"obj_clip_123"}\n200', stderr = '' }
+    end
+    local ok, obj_id = upload_to_anytype("sample.mp4", "https://youtube.com/watch?v=123", "src_1", false, "Test note", "video", "Test clip", "attempt_1")
+    h.assert_equals(ok, true)
+    h.assert_equals(obj_id, "obj_clip_123")
+
+    -- 4. Test upload_to_anytype failure retains file
+    h.subprocess = function(cmd)
+        return { status = 1, stdout = '{"error":"internal error"}\n500', stderr = 'error' }
+    end
+    local fail_ok = upload_to_anytype("sample.mp4", nil, nil, false)
+    h.assert_equals(fail_ok, false)
+
+    h.subprocess = old_sub
+end
 
 return anytype_upload

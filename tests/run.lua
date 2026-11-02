@@ -10,6 +10,7 @@ local eutils = require('encoder.utils')
 local mpv_encoder = require('encoder.mpv')
 local ffmpeg_encoder = require('encoder.ffmpeg')
 local encoder = require('encoder.encoder')
+local anytype_upload = require('anytype_upload')
 
 print("Running helpers tests...")
 h.run_tests()
@@ -34,6 +35,10 @@ print("ffmpeg encoder tests passed.")
 print("Running encoder facade tests...")
 encoder.run_tests()
 print("encoder facade tests passed.")
+
+print("Running anytype_upload tests...")
+anytype_upload.run_tests()
+print("anytype_upload tests passed.")
 
 print("ALL TESTS PASSED")
 os.exit(0)

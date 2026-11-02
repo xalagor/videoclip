@@ -18,6 +18,7 @@ local mp_properties = {
     ['current-tracks/audio/ff-index'] = 1,
     ['current-tracks/audio/codec'] = 'aac',
     ['track-list'] = {},
+    platform = 'windows',
 }
 
 local function get_property(name, default)
@@ -165,6 +166,17 @@ local mp_options_stub = {
 
 local mp_utils_stub = {
     format_json = format_json,
+    parse_json = function(str)
+        if not str or str == "" then return nil end
+        if str:find('"sources"') then
+            local sources = {}
+            for id, name in str:gmatch('"id"%s*:%s*"([^"]+)"%s*,%s*"name"%s*:%s*"([^"]+)"') do
+                table.insert(sources, { id = id, name = name, type = "game" })
+            end
+            return { sources = sources }
+        end
+        return {}
+    end,
     join_path = function(parent, child)
         return parent .. '/' .. child
     end,

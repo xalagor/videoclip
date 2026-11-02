@@ -28,18 +28,36 @@ this.is_mac = function()
     return mp.get_property("platform") == "darwin"
 end
 
-this.notify = function(message, level, duration)
-    level = level or 'info'
-    duration = duration or 1
-    mp.msg[level](message)
-    if level == "error" then
-        message = "{\\c&H7171f8&}" .. message
+local toast
+local function get_toast()
+    if not toast then
+        local ok, t = pcall(require, 'toast')
+        if ok and t then
+            toast = t
+        end
     end
-    mp.osd_message(ass_start .. "{\\fs12}{\\bord0.75}" .. message, duration)
+    return toast
+end
+
+this.notify = function(message, level, duration, link)
+    level = level or 'info'
+    duration = duration or 3
+    if mp.msg and mp.msg[level] then
+        mp.msg[level](message)
+    end
+    local t = get_toast()
+    if t and t.show then
+        t:show(message, level, duration, link)
+    elseif mp.osd_message then
+        if level == "error" then
+            message = "{\\c&H7171f8&}" .. message
+        end
+        mp.osd_message(ass_start .. "{\\fs12}{\\bord0.75}" .. message, duration)
+    end
 end
 
 this.notify_error = function(message, level, duration)
-    this.notify(message, level, duration)
+    this.notify(message, level or 'error', duration or 5)
 end
 
 this.subprocess = function(args, stdin)
