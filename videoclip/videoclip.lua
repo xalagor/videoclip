@@ -57,10 +57,11 @@ local config = {
     audio_format = 'opus', -- aac, opus
     audio_bitrate = '32k', -- 32k, 64k, 128k, 256k. aac requires higher bitrates.
     -- Corner of the video the menu card is anchored to: ASS \an tag.
-    -- 7 = top left, 9 = top right (the default), 1 = bottom left.
+    -- 7 = top left (the default), 9 = top right, 1 = bottom left.
     -- The card sizes, colours and font follow uosc's own configuration, so
     -- restyling uosc restyles the card. https://aegisub.org/docs/3.2/ASS_Tags/#\an
-    osd_align = 9,
+    osd_align = 7,
+    annotation_binding = 'Alt+c',
     clean_filename = true,
     -- Whether to upload to catbox (permanent) or litterbox (temporary)
     litterbox = true,
@@ -326,7 +327,7 @@ local uosc_config = {
 -- the log with warnings for all of uosc's other options.
 do
     local path = mp.command_native({ 'expand-path', '~~/script-opts/uosc.conf' })
-    local handle = path and io.open(path, 'r')
+    local handle = (type(path) == 'string') and io.open(path, 'r') or nil
     if handle then
         for line in handle:lines() do
             local key, value = line:match('^%s*([%w_]+)%s*=%s*(.-)%s*$')
@@ -356,7 +357,8 @@ local COLOR_SLOTS = {
 
 local palette = {
     foreground = 'ffffff',
-    background = '000000',
+    background = '161616',
+    border = '3d3d3d',
     success = 'a5e075',
     error = 'ff616e',
     accent = '00adee',
@@ -402,8 +404,8 @@ local function card_anchor(align)
     if not width or not height or width <= 0 or height <= 0 then
         return nil
     end
-    local margin_x = mp.get_property_number('osd-margin-x') or 22
-    local margin_y = mp.get_property_number('osd-margin-y') or 22
+    local margin_x = mp.get_property_number('osd-margin-x') or 24
+    local margin_y = mp.get_property_number('osd-margin-y') or 24
     if align == 1 then
         return string.format('{\\pos(%.0f,%.0f)', margin_x, height - margin_y)
     end
@@ -415,55 +417,118 @@ local function card_anchor(align)
 end
 
 -- `lines` is a list of rows, each a list of { text, color, bold, size } spans.
+-- Renders a styled left card with filled background box, border, padding, and clear text.
 local function render_card(lines, align)
+    align = align or config.osd_align or 7
     local scale = ui_scale()
     local fs = card_font_size()
 
-    local tags = {}
-    local anchor = card_anchor(align)
-    if anchor then
-        table.insert(tags, anchor)
+    local osd_w, osd_h = 1920, 1080
+    if mp.get_osd_size then
+        local w, h = mp.get_osd_size()
+        if w and w > 0 and h and h > 0 then
+            osd_w, osd_h = w, h
+        end
     end
 
-    table.insert(tags, string.format('{\\an%d\\fs%d', align, fs))
-    local font = mp.get_property('options/osd-font')
-    if font and font ~= '' then
-        table.insert(tags, string.format('\\fn%s', font))
+    local margin_x = mp.get_property_number('osd-margin-x') or 24
+    local margin_y = mp.get_property_number('osd-margin-y') or 24
+    local top_y = margin_y + (uosc_config.top_bar_size or 40) * scale
+
+    local pad_x = math.floor(18 * scale)
+    local pad_y = math.floor(16 * scale)
+    local line_h = math.floor(fs * 1.4)
+    local card_w = math.floor(380 * scale)
+    if card_w > osd_w - margin_x * 2 then
+        card_w = osd_w - margin_x * 2
     end
-    if uosc_config.font_bold then
-        table.insert(tags, '\\b1')
+
+    local num_rows = #lines
+    local card_h = pad_y * 2 + num_rows * line_h
+    if top_y + card_h > osd_h - margin_y then
+        top_y = math.max(margin_y, osd_h - margin_y - card_h)
     end
-    table.insert(tags, string.format('\\bord%.1f', uosc_config.text_border * scale))
-    table.insert(tags, '\\shad0')
-    -- uosc outlines text drawn on the video with its background colour.
-    table.insert(tags, string.format('\\3c&H%s&\\1c&H%s&}', bgr(palette.background), bgr(palette.foreground)))
+
+    local pos_x = margin_x
+    local pos_y = top_y
+    if align == 9 then
+        pos_x = osd_w - margin_x - card_w
+    elseif align == 1 then
+        pos_y = osd_h - margin_y - card_h
+    end
+
+    local bg_color = palette.background or '161616'
+    if bg_color == '000000' then bg_color = '161616' end
+    local border_color = palette.border or '3d3d3d'
+    local border_w = math.max(1.0, math.floor(1.2 * scale + 0.5))
+
+    -- 1. Background card with filled box (\p1), border and padding
+    local bg_tag = string.format(
+        "{\\an7\\pos(%d,%d)\\bord%.1f\\3c&H%s&\\1c&H%s&\\1a&H18&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
+        pos_x, pos_y,
+        border_w,
+        bgr(border_color),
+        bgr(bg_color),
+        card_w, card_w, card_h, card_h
+    )
+
+    -- 2. Clear text on top with padding
+    local text_x = pos_x + pad_x
+    local text_y = pos_y + pad_y
+
+    local text_tags = {}
+    local font_opt = mp.get_property('options/osd-font')
+    local fn_part = (font_opt and font_opt ~= '') and string.format('\\fn%s', font_opt) or ''
+    local bold_part = uosc_config.font_bold and '\\b1' or '\\b0'
+    table.insert(text_tags, string.format('{\\an7\\pos(%d,%d)\\fs%d%s%s\\bord0\\shad0}', text_x, text_y, fs, fn_part, bold_part))
 
     for i, row in ipairs(lines) do
         if i > 1 then
-            table.insert(tags, '\\N')
+            table.insert(text_tags, '\\N')
         end
         for _, span in ipairs(row) do
-            table.insert(tags, string.format('{\\1c&H%s&\\b%d\\fs%d}',
-                bgr(span.color or palette.foreground), span.bold and 1 or 0, span.size or fs))
-            table.insert(tags, span.text)
+            local span_fs = span.size or fs
+            local span_bold = span.bold and 1 or 0
+            local span_col = bgr(span.color or palette.foreground)
+            table.insert(text_tags, string.format('{\\1c&H%s&\\b%d\\fs%d}%s', span_col, span_bold, span_fs, span.text))
         end
     end
 
-    return table.concat(tags)
+    local bounds = {
+        x = pos_x,
+        y = pos_y,
+        w = card_w,
+        h = card_h,
+        text_x = text_x,
+        text_y = text_y,
+        line_h = line_h,
+    }
+
+    return bg_tag .. '\n' .. table.concat(text_tags), bounds
 end
 
 local function card_section(lines, title)
-    table.insert(lines, { { text = title, color = palette.dim, bold = true } })
+    if #lines > 0 then
+        table.insert(lines, { { text = "", size = math.floor(card_font_size() * 0.4) } })
+    end
+    if title and title ~= "" then
+        table.insert(lines, {
+            { text = string.upper(title), color = palette.accent, bold = true, size = card_font_size() - 1 }
+        })
+    end
 end
 
--- `value` is rendered as a hint, the way uosc renders a menu item's hint.
+-- `value` is rendered as a hint, with clear pointer/key hints.
 local function card_item(lines, key, text, value, value_color)
-    local row = {
-        { text = key, color = palette.accent, bold = true },
-        { text = '\\h ' .. text, color = palette.foreground },
-    }
+    local row = {}
+    if key and key ~= "" then
+        table.insert(row, { text = "[" .. key .. "]", color = palette.accent, bold = true })
+        table.insert(row, { text = '\\h ' .. text, color = palette.foreground })
+    else
+        table.insert(row, { text = text, color = palette.foreground })
+    end
     if value then
-        row[3] = { text = '\\h ' .. value, color = value_color or palette.dim, size = card_font_size() - 1 }
+        table.insert(row, { text = '\\h ' .. value, color = value_color or palette.dim, size = card_font_size() - 1 })
     end
     table.insert(lines, row)
 end
@@ -486,6 +551,8 @@ function Menu:new(parent)
         parent = parent,
         overlay = parent and parent.overlay or mp.create_osd_overlay('ass-events'),
         keybindings = {},
+        card_bounds = nil,
+        item_bounds = {},
     }
     return setmetatable(o, self)
 end
@@ -495,6 +562,30 @@ function Menu:overlay_draw(text)
     self.overlay:update()
 end
 
+function Menu:handle_click()
+    if not mp.get_mouse_pos then return end
+    local mx, my = mp.get_mouse_pos()
+    if not mx or not my then return end
+    if not self.card_bounds then return end
+
+    local b = self.card_bounds
+    -- Click outside the card closes the menu
+    if mx < b.x or mx > b.x + b.w or my < b.y or my > b.y + b.h then
+        self:close()
+        return
+    end
+
+    -- Click on an action item inside the card
+    if self.item_bounds then
+        for _, it in ipairs(self.item_bounds) do
+            if my >= it.y and my < it.y + it.h and it.fn then
+                it.fn()
+                return
+            end
+        end
+    end
+end
+
 function Menu:open()
     if self.parent then
         self.parent:close()
@@ -502,6 +593,9 @@ function Menu:open()
     for _, val in pairs(self.keybindings) do
         mp.add_forced_key_binding(val.key, val.key, val.fn)
     end
+    mp.add_forced_key_binding('MBTN_LEFT', 'videoclip-mouse-click', function()
+        self:handle_click()
+    end)
     self:update()
 end
 
@@ -509,6 +603,7 @@ function Menu:close()
     for _, val in pairs(self.keybindings) do
         mp.remove_key_binding(val.key)
     end
+    mp.remove_key_binding('videoclip-mouse-click')
     if self.parent then
         self.parent:open()
     else
@@ -517,7 +612,8 @@ function Menu:close()
 end
 
 function Menu:update()
-    self:overlay_draw(render_card({}, config.osd_align))
+    local text = render_card({}, config.osd_align)
+    self:overlay_draw(text)
 end
 
 ------------------------------------------------------------
@@ -534,6 +630,340 @@ local function upload_to_dest(file_path)
         anytype_upload.upload_to_anytype(file_path, encoder.get_youtube_url(), nil)
     else
         upload_video(file_path)
+    end
+end
+
+------------------------------------------------------------
+-- Draft Annotation Workflow
+
+local drafts = {}
+local active_draft_id = nil
+
+local function generate_draft_id()
+    local now = os.time()
+    return string.format("draft_%d_%d", now, #drafts + 1)
+end
+
+local function generate_attempt_id()
+    local now = os.time()
+    return string.format("att_%d_%04d", now, math.random(1000, 9999))
+end
+
+local function find_draft(draft_id)
+    if not draft_id then return nil end
+    for _, d in ipairs(drafts) do
+        if d.id == draft_id then
+            return d
+        end
+    end
+    return nil
+end
+
+local function remove_draft(draft_id)
+    for i, d in ipairs(drafts) do
+        if d.id == draft_id then
+            table.remove(drafts, i)
+            return d
+        end
+    end
+    return nil
+end
+
+local function get_newest_draft()
+    if #drafts > 0 then
+        return drafts[#drafts]
+    end
+    return nil
+end
+
+local function create_draft(kind, file_path, source_url, title)
+    kind = kind or "screenshot"
+    local default_title = title
+    if not default_title or default_title == "" then
+        default_title = h.clean_forbidden_characters(
+            mp.get_property("media-title", "clip")
+        )
+    end
+    if not default_title or default_title == "" then
+        default_title = "clip"
+    end
+
+    local draft = {
+        id = generate_draft_id(),
+        kind = kind,
+        file_path = file_path,
+        source_url = source_url or encoder.get_youtube_url(),
+        title = default_title,
+        note = "",
+        content_from_id = nil,
+        content_from_name = nil,
+        timestamp = mp.get_property_number("time-pos") or 0,
+        created_at = os.time(),
+        status = "draft",
+        attempt_id = generate_attempt_id(),
+    }
+    table.insert(drafts, draft)
+    active_draft_id = draft.id
+    return draft
+end
+
+local function open_draft_menu(draft)
+    if not draft then return end
+    active_draft_id = draft.id
+
+    local items = {
+        {
+            title = "Title: " .. (draft.title ~= "" and draft.title or "<none>"),
+            hint = "Enter to edit",
+            value = { "script-message-to", "videoclip", "annotate-edit-field", draft.id, "title" },
+        },
+        {
+            title = "Note: " .. (draft.note ~= "" and draft.note or "<empty>"),
+            hint = "Enter to edit / paste",
+            value = { "script-message-to", "videoclip", "annotate-edit-field", draft.id, "note" },
+        },
+        {
+            title = "Content From: " .. (draft.content_from_name or draft.content_from_id or "<unset>"),
+            hint = "Enter to search",
+            value = { "script-message-to", "videoclip", "annotate-search-sources", draft.id, "" },
+        },
+    }
+
+    if draft.content_from_id and draft.content_from_id ~= "" then
+        table.insert(items, {
+            title = "Clear Content From",
+            hint = "Unlink source",
+            value = { "script-message-to", "videoclip", "annotate-clear-source", draft.id },
+        })
+    end
+
+    if #drafts > 1 then
+        table.insert(items, {
+            title = string.format("Switch Draft (%d pending)...", #drafts),
+            hint = "Select another capture",
+            value = { "script-message-to", "videoclip", "annotate-pick-draft" },
+        })
+    end
+
+    table.insert(items, {
+        title = "Submit to Anytype",
+        hint = "Upload clip with metadata",
+        value = { "script-message-to", "videoclip", "annotate-submit", draft.id },
+    })
+
+    table.insert(items, {
+        title = "Cancel Draft",
+        hint = "Keep local file, discard draft",
+        value = { "script-message-to", "videoclip", "annotate-cancel", draft.id },
+    })
+
+    local menu = {
+        type = "videoclip-annotate",
+        title = "Annotate " .. draft.kind:gsub("^%l", string.upper) .. ": " .. (draft.title ~= "" and draft.title or "<untitled>"),
+        footnote = "ESC: Close menu (keeps draft) | Submit: Save to Anytype",
+        items = items,
+    }
+
+    mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(menu))
+    h.notify(string.format("Draft [%s]: %s\n(uosc menu opened)", draft.kind, draft.title), "info", 2)
+end
+
+local function handle_edit_field(draft_id, field)
+    local draft = find_draft(draft_id)
+    if not draft then return end
+    local current_val = draft[field] or ""
+    local label = field:gsub("^%l", string.upper)
+
+    local menu = {
+        type = "videoclip-edit-" .. field,
+        title = "Edit " .. label,
+        search_style = "palette",
+        search_debounce = "submit",
+        search_suggestion = current_val,
+        footnote = "Type and press Enter to save | ESC to cancel",
+        on_search = { "script-message-to", "videoclip", "annotate-save-field", draft_id, field },
+        on_paste = { "script-message-to", "videoclip", "annotate-save-field", draft_id, field },
+        items = {
+            {
+                title = "Keep current: " .. (current_val ~= "" and current_val or "<empty>"),
+                hint = "Return to draft",
+                value = { "script-message-to", "videoclip", "annotate-open", draft_id },
+            },
+            {
+                title = "Paste from clipboard",
+                hint = "Insert clipboard text",
+                value = { "script-message-to", "videoclip", "annotate-paste-field", draft_id, field },
+            },
+            {
+                title = "Clear " .. label,
+                hint = "Set to empty",
+                value = { "script-message-to", "videoclip", "annotate-save-field", draft_id, field, "" },
+            },
+            {
+                title = "Back to Draft",
+                hint = "Return without changing",
+                value = { "script-message-to", "videoclip", "annotate-open", draft_id },
+            },
+        },
+    }
+    mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(menu))
+end
+
+local function handle_save_field(draft_id, field, value)
+    local draft = find_draft(draft_id)
+    if not draft then return end
+    draft[field] = value or ""
+    open_draft_menu(draft)
+end
+
+local function handle_paste_field(draft_id, field)
+    local draft = find_draft(draft_id)
+    if not draft then return end
+    local pasted = p.clipboard.paste and p.clipboard.paste() or ""
+    if pasted ~= "" then
+        draft[field] = pasted
+    end
+    open_draft_menu(draft)
+end
+
+local function handle_search_sources(draft_id, query)
+    local draft = find_draft(draft_id)
+    if not draft then return end
+    query = query or ""
+
+    local ok, sources = pcall(anytype_upload.search_sources, query, 15)
+    if not ok or not sources then
+        sources = {}
+    end
+
+    local items = {}
+    for _, src in ipairs(sources) do
+        table.insert(items, {
+            title = src.name or src.id,
+            hint = src.type or "source",
+            value = { "script-message-to", "videoclip", "annotate-select-source", draft_id, src.id, src.name or src.id },
+        })
+    end
+
+    if #items == 0 then
+        table.insert(items, {
+            title = query ~= "" and ("No sources found for: " .. query) or "No sources found",
+            hint = "Type a different search term",
+            value = { "script-message-to", "videoclip", "annotate-search-sources", draft_id, "" },
+        })
+    end
+
+    table.insert(items, {
+        title = "Back to Draft",
+        hint = "Return without changing source",
+        value = { "script-message-to", "videoclip", "annotate-open", draft_id },
+    })
+
+    local menu = {
+        type = "videoclip-sources",
+        title = "Link Content From" .. (query ~= "" and (" (" .. query .. ")") or ""),
+        search_style = "palette",
+        search_debounce = "submit",
+        footnote = "Type to search linkable objects | Enter to choose | ESC to cancel",
+        on_search = { "script-message-to", "videoclip", "annotate-do-search", draft_id },
+        items = items,
+    }
+    mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(menu))
+end
+
+local function handle_select_source(draft_id, source_id, source_name)
+    local draft = find_draft(draft_id)
+    if not draft then return end
+    draft.content_from_id = source_id
+    draft.content_from_name = source_name or source_id
+    open_draft_menu(draft)
+end
+
+local function handle_clear_source(draft_id)
+    local draft = find_draft(draft_id)
+    if not draft then return end
+    draft.content_from_id = nil
+    draft.content_from_name = nil
+    open_draft_menu(draft)
+end
+
+local function handle_submit_draft(draft_id)
+    local draft = remove_draft(draft_id)
+    if not draft then
+        h.notify_error("Draft not found: " .. tostring(draft_id), "error", 3)
+        return false
+    end
+
+    mp.commandv("script-message-to", "uosc", "close-menu", "videoclip-annotate")
+
+    local media_type = draft.kind == "audio" and "audio" or (draft.kind == "screenshot" and "image" or "video")
+
+    return anytype_upload.upload_to_anytype(
+        draft.file_path,
+        draft.source_url,
+        draft.content_from_id,
+        true,
+        draft.note,
+        media_type,
+        draft.title,
+        draft.attempt_id
+    )
+end
+
+local function handle_cancel_draft(draft_id)
+    local draft = remove_draft(draft_id)
+    if not draft then return false end
+
+    mp.commandv("script-message-to", "uosc", "close-menu", "videoclip-annotate")
+
+    local msg = "Annotation cancelled."
+    if draft.file_path and draft.file_path ~= "" then
+        msg = msg .. "\nLocal file retained: " .. draft.file_path
+    end
+    h.notify(msg, "info", 4)
+    return true
+end
+
+local function handle_pick_draft()
+    if #drafts == 0 then
+        h.notify("No pending drafts", "info", 2)
+        return
+    end
+
+    local items = {}
+    for _, d in ipairs(drafts) do
+        table.insert(items, {
+            title = string.format("[%s] %s", d.kind:upper(), d.title ~= "" and d.title or "<untitled>"),
+            hint = string.format("Time: %s", h.human_readable_time(d.timestamp)),
+            value = { "script-message-to", "videoclip", "annotate-open", d.id },
+        })
+    end
+
+    table.insert(items, {
+        title = "Cancel",
+        hint = "Return to player",
+        value = { "script-message-to", "uosc", "close-menu", "videoclip-draft-picker" },
+    })
+
+    local menu = {
+        type = "videoclip-draft-picker",
+        title = "Select Pending Capture Draft",
+        footnote = "Choose a draft to edit or submit",
+        items = items,
+    }
+    mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(menu))
+end
+
+local function handle_annotate_command(mode)
+    if #drafts > 0 then
+        open_draft_menu(drafts[#drafts])
+    else
+        mode = (mode and mode ~= "") and mode or "video"
+        h.notify("Capturing frame for annotation...", "info", 2)
+        encoder.extract_screenshot(mode, function(file_path)
+            local draft = create_draft("screenshot", file_path)
+            open_draft_menu(draft)
+        end)
     end
 end
 
@@ -581,6 +1011,14 @@ main_menu.keybindings = {
     end },
     { key = 'x', fn = function()
         main_menu:create_clip('video', true)
+    end },
+    { key = config.annotation_binding or 'Alt+c', fn = function()
+        if main_menu.timings and (main_menu.timings['start'] or main_menu.timings['end']) then
+            main_menu:create_annotated_clip('video')
+        else
+            main_menu:close()
+            handle_annotate_command('video')
+        end
     end },
     { key = 'f', fn = function()
         main_menu:take_screenshot()
@@ -643,6 +1081,15 @@ function main_menu:create_clip(clip_type, upload)
     end
 end
 
+function main_menu:create_annotated_clip(clip_type)
+    clip_type = clip_type or 'video'
+    self:close()
+    encoder.create_clip(clip_type, function(file_path)
+        local draft = create_draft(clip_type, file_path)
+        open_draft_menu(draft)
+    end)
+end
+
 function main_menu:take_screenshot()
     self:close()
     encoder.extract_screenshot("video", function(file_path)
@@ -668,6 +1115,7 @@ end
 
 function main_menu:update()
     local lines = {}
+    local item_actions = {}
 
     if encoder.alive == false then
         table.insert(lines, { { text = 'mpv is not found in the PATH.', color = palette.error, bold = true } })
@@ -676,26 +1124,62 @@ function main_menu:update()
 
     card_section(lines, 'Timings')
     card_item(lines, 's', 'start time', h.human_readable_time(self.timings['start']))
+    item_actions[#lines] = function() self:set_time('start') end
     card_item(lines, 'e', 'end time', h.human_readable_time(self.timings['end']))
+    item_actions[#lines] = function() self:set_time('end') end
     card_item(lines, 'r', 'reset')
+    item_actions[#lines] = function() self:reset_timings() end
 
     card_section(lines, 'Create clip')
     card_item(lines, 'c', 'video clip')
+    item_actions[#lines] = function() self:create_clip('video') end
     card_item(lines, 'C', 'video clip 1080p')
+    item_actions[#lines] = function() self:create_clip('video-fullhd') end
     card_item(lines, 'a', 'audio clip')
+    item_actions[#lines] = function() self:create_clip('audio') end
     card_item(lines, 'f', 'screenshot')
+    item_actions[#lines] = function() self:take_screenshot() end
     card_item(lines, 'x', 'video clip to', fmt_upload_dest())
+    item_actions[#lines] = function() self:create_clip('video', true) end
+    local annot_key = config.annotation_binding or 'Alt+c'
+    card_item(lines, annot_key, 'annotate capture')
+    item_actions[#lines] = function()
+        if self.timings and (self.timings['start'] or self.timings['end']) then
+            self:create_annotated_clip('video')
+        else
+            self:close()
+            handle_annotate_command('video')
+        end
+    end
 
     card_section(lines, 'Crop')
     card_item(lines, 'k', 'select crop zone', current_crop_text())
+    item_actions[#lines] = function() self:start_crop() end
     card_item(lines, 'd', 'clear crop')
+    item_actions[#lines] = function() self:clear_crop() end
 
     card_section(lines, 'Options')
     card_item(lines, 'p', 'preferences')
+    item_actions[#lines] = function() pref_menu:open() end
     card_item(lines, 'o', 'open streamable.com')
+    item_actions[#lines] = function() p.open('https://streamable.com/') end
     card_item(lines, 'ESC', 'close')
+    item_actions[#lines] = function() self:close() end
 
-    self:overlay_draw(render_card(lines, config.osd_align))
+    local ass_text, bounds = render_card(lines, config.osd_align)
+    self.card_bounds = bounds
+    self.item_bounds = {}
+    if bounds and bounds.line_h then
+        for row_idx, fn in pairs(item_actions) do
+            table.insert(self.item_bounds, {
+                y = bounds.text_y + (row_idx - 1) * bounds.line_h,
+                h = bounds.line_h,
+                fn = fn,
+            })
+        end
+    end
+
+    self:overlay_draw(ass_text)
 end
 
 ------------------------------------------------------------
@@ -850,28 +1334,60 @@ function pref_menu:update()
     self:sync_from_config()
 
     local lines = {}
+    local item_actions = {}
+
     card_section(lines, 'Preferences')
     card_item(lines, 'r', 'video resolution', self:get_selected_resolution())
+    item_actions[#lines] = function() self:cycle_resolutions() end
     card_item(lines, 'f', 'video format', config.video_format)
+    item_actions[#lines] = function() self:cycle_formats('video_format') end
     card_item(lines, 'a', 'audio format', config.audio_format)
+    item_actions[#lines] = function() self:cycle_formats('audio_format') end
     card_item(lines, 'b', 'video bitrate', config.video_bitrate)
+    item_actions[#lines] = function() self:cycle_list('video_bitrates', 'video_bitrate') end
     card_item(lines, 'B', 'audio bitrate', config.audio_bitrate)
+    item_actions[#lines] = function() self:cycle_list('audio_bitrates', 'audio_bitrate') end
     card_item(lines, 'm', 'mute audio', mp.get_property("mute"))
+    item_actions[#lines] = function()
+        mp.commandv("cycle", "mute")
+        self:update()
+    end
     card_item(lines, 'e', 'embed subtitles', mp.get_property("sub-visibility"))
+    item_actions[#lines] = function()
+        mp.commandv("cycle", "sub-visibility")
+        self:update()
+    end
 
     card_section(lines, 'Upload')
     card_item(lines, 'u', 'destination', fmt_upload_dest())
+    item_actions[#lines] = function() self:cycle_upload_dests() end
     if config.upload_dest == 'litterbox' then
         card_item(lines, 'z', 'litterbox expires after', config.litterbox_expire)
     else
         card_item(lines, 'z', 'litterbox expires after', 'N/A')
     end
+    item_actions[#lines] = function() self:cycle_litterbox_expirations() end
 
     card_section(lines, 'Save')
     card_item(lines, 's', 'save preferences')
+    item_actions[#lines] = function() self:save() end
     card_item(lines, 'ESC', 'back')
+    item_actions[#lines] = function() self:close() end
 
-    self:overlay_draw(render_card(lines, config.osd_align))
+    local ass_text, bounds = render_card(lines, config.osd_align)
+    self.card_bounds = bounds
+    self.item_bounds = {}
+    if bounds and bounds.line_h then
+        for row_idx, fn in pairs(item_actions) do
+            table.insert(self.item_bounds, {
+                y = bounds.text_y + (row_idx - 1) * bounds.line_h,
+                h = bounds.line_h,
+                fn = fn,
+            })
+        end
+    end
+
+    self:overlay_draw(ass_text)
 end
 
 ------------------------------------------------------------
@@ -890,6 +1406,11 @@ local main = (function()
         cfg_mgr.validate_config(config)
         encoder.init(config, main_menu.timings)
         mp.add_key_binding('c', 'videoclip-menu-open', main_menu.open)
+        if config.annotation_binding and config.annotation_binding ~= '' then
+            mp.add_key_binding(config.annotation_binding, 'videoclip-annotate-key', function()
+                handle_annotate_command('video')
+            end)
+        end
         mp.msg.warn("Press 'c' to open the videoclip menu.")
     end
 end)()
@@ -902,5 +1423,142 @@ mp.register_script_message("videoclip-screenshot", function(mode)
         anytype_upload.upload_to_anytype(file_path, encoder.get_youtube_url(), nil)
     end)
 end)
+
+mp.register_script_message("videoclip-annotate", handle_annotate_command)
+mp.register_script_message("annotate-open", function(draft_id)
+    local draft = find_draft(draft_id)
+    if draft then open_draft_menu(draft) end
+end)
+mp.register_script_message("annotate-edit-field", handle_edit_field)
+mp.register_script_message("annotate-save-field", handle_save_field)
+mp.register_script_message("annotate-paste-field", handle_paste_field)
+mp.register_script_message("annotate-search-sources", handle_search_sources)
+mp.register_script_message("annotate-do-search", handle_search_sources)
+mp.register_script_message("annotate-select-source", handle_select_source)
+mp.register_script_message("annotate-clear-source", handle_clear_source)
+mp.register_script_message("annotate-submit", handle_submit_draft)
+mp.register_script_message("annotate-cancel", handle_cancel_draft)
+mp.register_script_message("annotate-pick-draft", handle_pick_draft)
+
+local videoclip = {
+    config = config,
+    main_menu = main_menu,
+    pref_menu = pref_menu,
+    render_card = render_card,
+    card_item = card_item,
+    card_section = card_section,
+    create_draft = create_draft,
+    find_draft = find_draft,
+    remove_draft = remove_draft,
+    get_newest_draft = get_newest_draft,
+    get_drafts = function() return drafts end,
+    reset_drafts = function() drafts = {} end,
+    open_draft_menu = open_draft_menu,
+    handle_edit_field = handle_edit_field,
+    handle_save_field = handle_save_field,
+    handle_paste_field = handle_paste_field,
+    handle_search_sources = handle_search_sources,
+    handle_select_source = handle_select_source,
+    handle_clear_source = handle_clear_source,
+    handle_submit_draft = handle_submit_draft,
+    handle_cancel_draft = handle_cancel_draft,
+    handle_annotate_command = handle_annotate_command,
+    handle_pick_draft = handle_pick_draft,
+}
+
+videoclip.run_tests = function()
+    -- 1. Test default configuration
+    h.assert_equals(config.osd_align, 7)
+    h.assert_equals(config.annotation_binding, 'Alt+c')
+
+    -- 2. Test render_card produces styled card with filled box, border, padding, and text
+    local lines = {
+        { { text = "[s]", color = "00adee", bold = true }, { text = " start time", color = "ffffff" } },
+        { { text = "[c]", color = "00adee", bold = true }, { text = " video clip", color = "ffffff" } },
+        { { text = "[Alt+c]", color = "00adee", bold = true }, { text = " annotate capture", color = "ffffff" } },
+    }
+    local card_str, bounds = render_card(lines, 7)
+    h.assert_equals(card_str:find("\\an7") ~= nil, true)
+    h.assert_equals(card_str:find("\\p1") ~= nil, true)
+    h.assert_equals(card_str:find("m 0 0 l") ~= nil, true)
+    h.assert_equals(card_str:find("\\1a&H18&") ~= nil, true)
+    h.assert_equals(card_str:find("%[Alt%+c%]") ~= nil, true)
+    h.assert_equals(bounds ~= nil, true)
+    h.assert_equals(bounds.w > 0 and bounds.h > 0, true)
+
+    -- 3. Test card item and section helpers
+    local test_lines = {}
+    card_section(test_lines, "Test Section")
+    h.assert_equals(#test_lines >= 1, true)
+    card_item(test_lines, "Alt+c", "annotate capture", "hint")
+    h.assert_equals(#test_lines >= 2, true)
+    h.assert_equals(test_lines[#test_lines][1].text, "[Alt+c]")
+
+    -- 4. Test draft lifecycle: create, find, isolate
+    videoclip.reset_drafts()
+    local d1 = create_draft("screenshot", "/tmp/shot1.png", "https://video.test/1", "Frame 1")
+    local d2 = create_draft("video", "/tmp/clip2.mp4", "https://video.test/2", "Clip 2")
+    h.assert_equals(d1.id ~= d2.id, true)
+    h.assert_equals(d1.attempt_id ~= d2.attempt_id, true)
+    h.assert_equals(d1.title, "Frame 1")
+    h.assert_equals(d2.title, "Clip 2")
+    h.assert_equals(d1.kind, "screenshot")
+    h.assert_equals(d2.kind, "video")
+    h.assert_equals(get_newest_draft().id, d2.id)
+
+    -- 5. Test field editing (title, note, unicode)
+    handle_save_field(d1.id, "title", "Annotated Frame 1 - 画面")
+    h.assert_equals(d1.title, "Annotated Frame 1 - 画面")
+    handle_save_field(d1.id, "note", "Multi-line note\nwith unicode ★")
+    h.assert_equals(d1.note, "Multi-line note\nwith unicode ★")
+
+    -- 6. Test source linking and clearing
+    handle_select_source(d1.id, "src_game_99", "Honkai: Star Rail")
+    h.assert_equals(d1.content_from_id, "src_game_99")
+    h.assert_equals(d1.content_from_name, "Honkai: Star Rail")
+    handle_clear_source(d1.id)
+    h.assert_equals(d1.content_from_id, nil)
+    h.assert_equals(d1.content_from_name, nil)
+
+    -- 7. Test draft cancel (retains local file, discards draft)
+    local cancel_ok = handle_cancel_draft(d1.id)
+    h.assert_equals(cancel_ok, true)
+    h.assert_equals(find_draft(d1.id), nil)
+    -- d2 should still be intact
+    h.assert_equals(find_draft(d2.id) ~= nil, true)
+
+    -- 8. Test draft submit
+    local old_sub = h.subprocess
+    h.subprocess = function(cmd)
+        return { status = 0, stdout = '{"jobId":"j1","objectId":"obj_draft_123"}\n200', stderr = '' }
+    end
+    local submit_ok = handle_submit_draft(d2.id)
+    h.assert_equals(submit_ok, true)
+    h.assert_equals(find_draft(d2.id), nil)
+    h.subprocess = old_sub
+
+    -- 9. Test mouse click handling on Menu
+    local click_triggered = false
+    local test_menu = Menu:new()
+    test_menu.card_bounds = { x = 20, y = 20, w = 200, h = 200 }
+    test_menu.item_bounds = {
+        { y = 50, h = 30, fn = function() click_triggered = true end }
+    }
+    local old_mouse_pos = mp.get_mouse_pos
+    mp.get_mouse_pos = function() return 50, 60 end
+    test_menu:handle_click()
+    h.assert_equals(click_triggered, true)
+
+    local closed = false
+    test_menu.close = function() closed = true end
+    mp.get_mouse_pos = function() return 500, 500 end
+    test_menu:handle_click()
+    h.assert_equals(closed, true)
+    mp.get_mouse_pos = old_mouse_pos
+
+    videoclip.reset_drafts()
+end
+
+return videoclip
 
 

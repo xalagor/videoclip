@@ -38,8 +38,10 @@ local function set_property(name, value)
 end
 
 local function command_native(command)
-    local args = command.args or {}
-    if args[1] == 'mpv' and args[2] == '--version' then
+    local args = command.args or command or {}
+    if args[1] == 'expand-path' then
+        return nil
+    elseif args[1] == 'mpv' and args[2] == '--version' then
         return { status = 0, stdout = 'mpv 0.40.0', stderr = '' }
     elseif args[1] == 'ffmpeg' and args[2] == '-version' then
         return { status = 0, stdout = 'ffmpeg version n8.1.2', stderr = '' }
@@ -57,13 +59,54 @@ local function noop()
     return
 end
 
+local mp_script_messages = {}
+local mp_last_commandv = {}
+
 local mp_stub = {
     _videoclip_test_stub = true,
     get_property = get_property,
     get_property_native = get_property_native,
     set_property = set_property,
+    get_property_number = function(name, default)
+        local v = tonumber(get_property(name, default))
+        return v ~= nil and v or default
+    end,
+    get_property_bool = function(name, default)
+        local v = get_property(name, default)
+        if v == 'yes' or v == true then return true end
+        if v == 'no' or v == false then return false end
+        return default
+    end,
+    get_osd_size = function()
+        return 1920, 1080
+    end,
+    create_osd_overlay = function(format)
+        return {
+            data = '',
+            update = noop,
+            remove = noop,
+        }
+    end,
     command_native = command_native,
     command_native_async = command_native_async,
+    commandv = function(...)
+        table.insert(mp_last_commandv, { ... })
+    end,
+    add_forced_key_binding = noop,
+    remove_key_binding = noop,
+    add_key_binding = noop,
+    register_event = noop,
+    register_script_message = function(name, fn)
+        mp_script_messages[name] = fn
+    end,
+    get_mouse_pos = function()
+        return 100, 100
+    end,
+    get_time = function()
+        return os.time()
+    end,
+    script_messages = mp_script_messages,
+    commandv_history = mp_last_commandv,
     msg = {
         info = noop,
         warn = noop,
@@ -164,10 +207,16 @@ local mp_options_stub = {
     read_options = noop,
 }
 
+local native_mp_utils = package.loaded['mp.utils']
+
 local mp_utils_stub = {
     format_json = format_json,
     parse_json = function(str)
         if not str or str == "" then return nil end
+        if native_mp_utils and native_mp_utils.parse_json then
+            local ok, res = pcall(native_mp_utils.parse_json, str)
+            if ok and res ~= nil then return res end
+        end
         if str:find('"sources"') then
             local sources = {}
             for id, name in str:gmatch('"id"%s*:%s*"([^"]+)"%s*,%s*"name"%s*:%s*"([^"]+)"') do

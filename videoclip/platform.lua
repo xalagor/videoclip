@@ -62,16 +62,23 @@ this.clipboard = (function()
         self.copy = function(text)
             return h.subprocess({ self.clip_exe, '-command', 'Set-Clipboard -Value \'' .. text .. '\'' })
         end
+        self.paste = function()
+            local r = h.subprocess({ self.clip_exe, '-NoProfile', '-command', 'Get-Clipboard' })
+            return (r.status == 0 and r.stdout) and h.strip(r.stdout) or ""
+        end
     else
         if this.platform == this.Platform.macos then
             self.clip_exe = "pbcopy"
             self.clip_cmd = "LANG=en_US.UTF-8 pbcopy"
+            self.paste_cmd = "pbpaste"
         elseif h.is_wayland() then
             self.clip_exe = "wl-copy"
             self.clip_cmd = "wl-copy"
+            self.paste_cmd = "wl-paste"
         else
             self.clip_exe = "xclip"
             self.clip_cmd = "xclip -i -selection clipboard"
+            self.paste_cmd = "xclip -o -selection clipboard"
         end
         self.copy = function(text)
             local handle = io.popen(self.clip_cmd, 'w')
@@ -85,6 +92,15 @@ this.clipboard = (function()
             else
                 return { status = 1 }
             end
+        end
+        self.paste = function()
+            local handle = io.popen(self.paste_cmd, 'r')
+            if handle then
+                local content = handle:read('*a')
+                handle:close()
+                return h.strip(content or "")
+            end
+            return ""
         end
     end
     return self

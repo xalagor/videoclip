@@ -43,6 +43,7 @@ this.get_default = function()
         font_size = 24,
         osd_align = 7, -- https://aegisub.org/docs/3.2/ASS_Tags/#\an
         osd_outline = 1.5,
+        annotation_binding = 'Alt+c',
         clean_filename = true,
         -- Whether to upload to catbox (permanent) or litterbox (temporary)
         litterbox = true,
