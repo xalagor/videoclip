@@ -12,6 +12,7 @@ local ffmpeg_encoder = require('encoder.ffmpeg')
 local encoder = require('encoder.encoder')
 local anytype_upload = require('anytype_upload')
 local videoclip = require('videoclip.videoclip')
+local uosc_adapter = require('uosc_adapter')
 
 print("Running helpers tests...")
 h.run_tests()
@@ -44,6 +45,10 @@ print("anytype_upload tests passed.")
 print("Running videoclip tests...")
 videoclip.run_tests()
 print("videoclip tests passed.")
+
+print("Running uosc adapter tests...")
+uosc_adapter.run_tests()
+print("uosc adapter tests passed.")
 
 print("ALL TESTS PASSED")
 os.exit(0)

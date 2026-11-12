@@ -536,8 +536,7 @@ end
 ------------------------------------------------------------
 -- Menu interface
 --
--- A Menu owns one ASS overlay, shared with its parent when it has one, and
--- binds its hotkeys with mp.add_forced_key_binding only while it is visible.
+-- Menus bind their hotkeys with mp.add_forced_key_binding only while visible.
 -- Closing releases them, so the plugin keeps the original single-key UX and
 -- the user's own mpv bindings come back on ESC.
 
@@ -545,75 +544,55 @@ local Menu = {}
 Menu.__index = Menu
 
 local main_menu, pref_menu
+local panel_extension_ready = false
 
-function Menu:new(parent)
-    local o = {
-        parent = parent,
-        overlay = parent and parent.overlay or mp.create_osd_overlay('ass-events'),
-        keybindings = {},
-        card_bounds = nil,
-        item_bounds = {},
-    }
-    return setmetatable(o, self)
+function Menu:new(parent, menu_type)
+    return setmetatable({ parent = parent, menu_type = menu_type, keybindings = {}, menu_open = false, generation = 0 }, self)
 end
 
-function Menu:overlay_draw(text)
-    self.overlay.data = text
-    self.overlay:update()
-end
-
-function Menu:handle_click()
-    if not mp.get_mouse_pos then return end
-    local mx, my = mp.get_mouse_pos()
-    if not mx or not my then return end
-    if not self.card_bounds then return end
-
-    local b = self.card_bounds
-    -- Click outside the card closes the menu
-    if mx < b.x or mx > b.x + b.w or my < b.y or my > b.y + b.h then
-        self:close()
-        return
-    end
-
-    -- Click on an action item inside the card
-    if self.item_bounds then
-        for _, it in ipairs(self.item_bounds) do
-            if my >= it.y and my < it.y + it.h and it.fn then
-                it.fn()
-                return
-            end
-        end
+local function menu_closed(menu_type, generation)
+    local menu = menu_type == (main_menu and main_menu.menu_type) and main_menu or (menu_type == (pref_menu and pref_menu.menu_type) and pref_menu or nil)
+    if not menu or tostring(menu.generation) ~= tostring(generation) then return end
+    menu.menu_open = false
+    for _, binding in ipairs(menu.keybindings) do
+        mp.remove_key_binding('videoclip-' .. menu.menu_type .. '-' .. binding.key)
     end
 end
 
 function Menu:open()
-    if self.parent then
-        self.parent:close()
+    if not panel_extension_ready then
+        mp.msg.warn('[videoclip] uosc native panel unavailable; enable the videoclip uosc extension')
+        return
     end
-    for _, val in pairs(self.keybindings) do
-        mp.add_forced_key_binding(val.key, val.key, val.fn)
+    if not panel_extension_ready then
+        mp.msg.warn('[videoclip] uosc native panel unavailable; enable the videoclip uosc extension')
+        return
     end
-    mp.add_forced_key_binding('MBTN_LEFT', 'videoclip-mouse-click', function()
-        self:handle_click()
-    end)
-    self:update()
+    for _, menu in ipairs({ main_menu, pref_menu }) do
+        if menu and menu.menu_open and menu ~= self then menu:close() end
+    end
+    self.generation = self.generation + 1
+    self.menu_open = true
+    self:update(true)
 end
 
 function Menu:close()
-    for _, val in pairs(self.keybindings) do
-        mp.remove_key_binding(val.key)
-    end
-    mp.remove_key_binding('videoclip-mouse-click')
-    if self.parent then
-        self.parent:open()
-    else
-        self.overlay:remove()
-    end
+    self.menu_open = false
+    mp.commandv('script-message-to', 'uosc', 'videoclip-uosc-panel-v1', utils.format_json({open=false, rows={}}))
 end
 
-function Menu:update()
-    local text = render_card({}, config.osd_align)
-    self:overlay_draw(text)
+function Menu:show(menu, opening)
+    local rows = {}
+    for _, item in ipairs(menu.items or {}) do
+        local value = item.value
+        local action
+        if type(value) == 'table' and value[1] == 'script-message-to' and value[2] == 'videoclip' then
+            local expected = self == pref_menu and 'preferences-action' or 'main-action'
+            if value[3] == expected and type(value[4]) == 'string' then action = value[4] end
+        end
+        if action then rows[#rows + 1] = {title=item.title or '', action=action} end
+    end
+    mp.commandv('script-message-to', 'uosc', 'videoclip-uosc-panel-v1', utils.format_json({open=true, title=menu.title, rows=rows}))
 end
 
 ------------------------------------------------------------
@@ -970,7 +949,7 @@ end
 ------------------------------------------------------------
 -- Main menu
 
-main_menu = Menu:new()
+main_menu = Menu:new(nil, 'videoclip-main')
 main_menu.timings = Timings:new()
 
 local function current_crop_text()
@@ -1113,79 +1092,39 @@ main_menu.open = function()
     Menu.open(main_menu)
 end
 
-function main_menu:update()
-    local lines = {}
-    local item_actions = {}
-
-    if encoder.alive == false then
-        table.insert(lines, { { text = 'mpv is not found in the PATH.', color = palette.error, bold = true } })
-        card_section(lines, '')
+function main_menu:update(opening)
+    local items = {}
+    local function add(title, hint, action)
+        items[#items + 1] = { title = title, hint = hint, value = { 'script-message-to', 'videoclip', 'main-action', action } }
     end
-
-    card_section(lines, 'Timings')
-    card_item(lines, 's', 'start time', h.human_readable_time(self.timings['start']))
-    item_actions[#lines] = function() self:set_time('start') end
-    card_item(lines, 'e', 'end time', h.human_readable_time(self.timings['end']))
-    item_actions[#lines] = function() self:set_time('end') end
-    card_item(lines, 'r', 'reset')
-    item_actions[#lines] = function() self:reset_timings() end
-
-    card_section(lines, 'Create clip')
-    card_item(lines, 'c', 'video clip')
-    item_actions[#lines] = function() self:create_clip('video') end
-    card_item(lines, 'C', 'video clip 1080p')
-    item_actions[#lines] = function() self:create_clip('video-fullhd') end
-    card_item(lines, 'a', 'audio clip')
-    item_actions[#lines] = function() self:create_clip('audio') end
-    card_item(lines, 'f', 'screenshot')
-    item_actions[#lines] = function() self:take_screenshot() end
-    card_item(lines, 'x', 'video clip to', fmt_upload_dest())
-    item_actions[#lines] = function() self:create_clip('video', true) end
-    local annot_key = config.annotation_binding or 'Alt+c'
-    card_item(lines, annot_key, 'annotate capture')
-    item_actions[#lines] = function()
-        if self.timings and (self.timings['start'] or self.timings['end']) then
-            self:create_annotated_clip('video')
-        else
-            self:close()
-            handle_annotate_command('video')
-        end
+    local function heading(title)
+        items[#items + 1] = { title = title, selectable = false, muted = true }
     end
-
-    card_section(lines, 'Crop')
-    card_item(lines, 'k', 'select crop zone', current_crop_text())
-    item_actions[#lines] = function() self:start_crop() end
-    card_item(lines, 'd', 'clear crop')
-    item_actions[#lines] = function() self:clear_crop() end
-
-    card_section(lines, 'Options')
-    card_item(lines, 'p', 'preferences')
-    item_actions[#lines] = function() pref_menu:open() end
-    card_item(lines, 'o', 'open streamable.com')
-    item_actions[#lines] = function() p.open('https://streamable.com/') end
-    card_item(lines, 'ESC', 'close')
-    item_actions[#lines] = function() self:close() end
-
-    local ass_text, bounds = render_card(lines, config.osd_align)
-    self.card_bounds = bounds
-    self.item_bounds = {}
-    if bounds and bounds.line_h then
-        for row_idx, fn in pairs(item_actions) do
-            table.insert(self.item_bounds, {
-                y = bounds.text_y + (row_idx - 1) * bounds.line_h,
-                h = bounds.line_h,
-                fn = fn,
-            })
-        end
-    end
-
-    self:overlay_draw(ass_text)
+    if encoder.alive == false then add('Encoder unavailable', 'mpv is not found in PATH', 'noop') end
+    heading('TIMINGS')
+    add('Start: ' .. h.human_readable_time(self.timings.start), 's', 'start')
+    add('End: ' .. h.human_readable_time(self.timings['end']), 'e', 'end')
+    add('Reset timings', 'r', 'reset')
+    heading('CREATE CLIP')
+    add('Video clip', 'Create video clip', 'video')
+    add('Video clip 1080p', 'Create 1080p video clip', 'video-fullhd')
+    add('Audio clip', 'Create audio clip', 'audio')
+    add('Screenshot', 'Capture a screenshot', 'screenshot')
+    add('Upload video clip', 'Destination: ' .. fmt_upload_dest(), 'upload')
+    add('Annotate capture', config.annotation_binding or 'Alt+c', 'annotate')
+    heading('CROP')
+    add('Select crop zone', current_crop_text(), 'crop')
+    add('Clear crop', 'Remove crop filter', 'clear-crop')
+    heading('OPTIONS')
+    add('Preferences', 'Configure videoclip', 'preferences')
+    add('Open streamable.com', 'Open website', 'streamable')
+    self:show({ title = 'Videoclip', footnote = 'ESC: Close | Select an item to run', items = items }, opening == true)
 end
 
 ------------------------------------------------------------
 -- Preferences
 
-pref_menu = Menu:new(main_menu)
+pref_menu = Menu:new(main_menu, 'videoclip-preferences')
 
 pref_menu.resolutions = {
     { w = -2, h = -2 },
@@ -1238,12 +1177,8 @@ pref_menu.keybindings = {
     { key = 's', fn = function()
         pref_menu:save()
     end },
-    { key = 'q', fn = function()
-        pref_menu:close()
-    end },
-    { key = 'ESC', fn = function()
-        pref_menu:close()
-    end },
+    { key = 'q', fn = function() main_menu:open() end },
+    { key = 'ESC', fn = function() main_menu:open() end }
 }
 
 -- Select the entry that matches the current config value, so the card always
@@ -1330,64 +1265,24 @@ function pref_menu:save()
     self:update()
 end
 
-function pref_menu:update()
+function pref_menu:update(opening)
     self:sync_from_config()
-
-    local lines = {}
-    local item_actions = {}
-
-    card_section(lines, 'Preferences')
-    card_item(lines, 'r', 'video resolution', self:get_selected_resolution())
-    item_actions[#lines] = function() self:cycle_resolutions() end
-    card_item(lines, 'f', 'video format', config.video_format)
-    item_actions[#lines] = function() self:cycle_formats('video_format') end
-    card_item(lines, 'a', 'audio format', config.audio_format)
-    item_actions[#lines] = function() self:cycle_formats('audio_format') end
-    card_item(lines, 'b', 'video bitrate', config.video_bitrate)
-    item_actions[#lines] = function() self:cycle_list('video_bitrates', 'video_bitrate') end
-    card_item(lines, 'B', 'audio bitrate', config.audio_bitrate)
-    item_actions[#lines] = function() self:cycle_list('audio_bitrates', 'audio_bitrate') end
-    card_item(lines, 'm', 'mute audio', mp.get_property("mute"))
-    item_actions[#lines] = function()
-        mp.commandv("cycle", "mute")
-        self:update()
+    local items = {}
+    local function add(title, hint, action)
+        items[#items + 1] = { title = title, hint = hint, value = { 'script-message-to', 'videoclip', 'preferences-action', action } }
     end
-    card_item(lines, 'e', 'embed subtitles', mp.get_property("sub-visibility"))
-    item_actions[#lines] = function()
-        mp.commandv("cycle", "sub-visibility")
-        self:update()
-    end
-
-    card_section(lines, 'Upload')
-    card_item(lines, 'u', 'destination', fmt_upload_dest())
-    item_actions[#lines] = function() self:cycle_upload_dests() end
-    if config.upload_dest == 'litterbox' then
-        card_item(lines, 'z', 'litterbox expires after', config.litterbox_expire)
-    else
-        card_item(lines, 'z', 'litterbox expires after', 'N/A')
-    end
-    item_actions[#lines] = function() self:cycle_litterbox_expirations() end
-
-    card_section(lines, 'Save')
-    card_item(lines, 's', 'save preferences')
-    item_actions[#lines] = function() self:save() end
-    card_item(lines, 'ESC', 'back')
-    item_actions[#lines] = function() self:close() end
-
-    local ass_text, bounds = render_card(lines, config.osd_align)
-    self.card_bounds = bounds
-    self.item_bounds = {}
-    if bounds and bounds.line_h then
-        for row_idx, fn in pairs(item_actions) do
-            table.insert(self.item_bounds, {
-                y = bounds.text_y + (row_idx - 1) * bounds.line_h,
-                h = bounds.line_h,
-                fn = fn,
-            })
-        end
-    end
-
-    self:overlay_draw(ass_text)
+    add('Video resolution', self:get_selected_resolution(), 'resolution')
+    add('Video format', config.video_format, 'video-format')
+    add('Audio format', config.audio_format, 'audio-format')
+    add('Video bitrate', config.video_bitrate, 'video-bitrate')
+    add('Audio bitrate', config.audio_bitrate, 'audio-bitrate')
+    add('Mute audio', mp.get_property('mute'), 'mute')
+    add('Embed subtitles', mp.get_property('sub-visibility'), 'subtitles')
+    add('Upload destination', fmt_upload_dest(), 'destination')
+    add('Litterbox expiration', config.upload_dest == 'litterbox' and config.litterbox_expire or 'N/A', 'expiration')
+    add('Save preferences', 'Write settings to disk', 'save')
+    add('Back to Videoclip', 'q', 'back')
+    self:show({ title = 'Videoclip Preferences', footnote = 'ESC: Back | Select an item to change', items = items }, opening == true)
 end
 
 ------------------------------------------------------------
@@ -1403,6 +1298,7 @@ local main = (function()
             main_executed = true
         end
 
+        mp.commandv('script-message-to', 'uosc', 'videoclip-uosc-panel-capabilities-v1')
         cfg_mgr.validate_config(config)
         encoder.init(config, main_menu.timings)
         mp.add_key_binding('c', 'videoclip-menu-open', main_menu.open)
@@ -1416,6 +1312,56 @@ local main = (function()
 end)()
 
 mp.register_event("file-loaded", main)
+
+mp.register_script_message('menu-closed', menu_closed)
+mp.register_script_message('videoclip-uosc-panel-ready-v1', function(version) panel_extension_ready = version == '1' end)
+mp.commandv('script-message-to', 'uosc', 'videoclip-uosc-panel-capabilities-v1')
+mp.register_script_message('panel-closed', function()
+    if main_menu then main_menu.menu_open = false end
+    if pref_menu then pref_menu.menu_open = false end
+end)
+mp.register_script_message('panel-action', function(action)
+    if not main_menu.menu_open and not pref_menu.menu_open then return end
+    mp.commandv('script-message', pref_menu.menu_open and 'preferences-action' or 'main-action', action)
+end)
+mp.register_script_message('main-action', function(action)
+    local actions = {
+        noop = function() end,
+        start = function() main_menu:set_time('start') end,
+        ['end'] = function() main_menu:set_time('end') end,
+        reset = function() main_menu:reset_timings() end,
+        video = function() main_menu:create_clip('video') end,
+        ['video-fullhd'] = function() main_menu:create_clip('video-fullhd') end,
+        audio = function() main_menu:create_clip('audio') end,
+        screenshot = function() main_menu:take_screenshot() end,
+        upload = function() main_menu:create_clip('video', true) end,
+        annotate = function()
+            if main_menu.timings.start or main_menu.timings['end'] then main_menu:create_annotated_clip('video')
+            else main_menu:close(); handle_annotate_command('video') end
+        end,
+        crop = function() main_menu:start_crop() end,
+        ['clear-crop'] = function() main_menu:clear_crop() end,
+        preferences = function() pref_menu:open() end,
+        streamable = function() p.open('https://streamable.com/') end,
+    }
+    if actions[action] then actions[action]() end
+end)
+mp.register_script_message('preferences-action', function(action)
+    local actions = {
+        resolution = function() pref_menu:cycle_resolutions() end,
+        ['video-format'] = function() pref_menu:cycle_formats('video_format') end,
+        ['audio-format'] = function() pref_menu:cycle_formats('audio_format') end,
+        ['video-bitrate'] = function() pref_menu:cycle_list('video_bitrates', 'video_bitrate') end,
+        ['audio-bitrate'] = function() pref_menu:cycle_list('audio_bitrates', 'audio_bitrate') end,
+        mute = function() mp.commandv('cycle', 'mute'); pref_menu:update() end,
+        subtitles = function() mp.commandv('cycle', 'sub-visibility'); pref_menu:update() end,
+        destination = function() pref_menu:cycle_upload_dests() end,
+        expiration = function() pref_menu:cycle_litterbox_expirations() end,
+        save = function() pref_menu:save() end,
+        back = function() main_menu:open() end,
+    }
+    if actions[action] then actions[action]() end
+end)
 
 mp.register_script_message("videoclip-screenshot", function(mode)
     mode = (mode and mode ~= "") and mode or "video"
@@ -1444,9 +1390,7 @@ local videoclip = {
     config = config,
     main_menu = main_menu,
     pref_menu = pref_menu,
-    render_card = render_card,
-    card_item = card_item,
-    card_section = card_section,
+
     create_draft = create_draft,
     find_draft = find_draft,
     remove_draft = remove_draft,
@@ -1471,7 +1415,18 @@ videoclip.run_tests = function()
     h.assert_equals(config.osd_align, 7)
     h.assert_equals(config.annotation_binding, 'Alt+c')
 
-    -- 2. Test render_card produces styled card with filled box, border, padding, and text
+    -- Native main and preferences menus are identified for uosc.
+    h.assert_equals(main_menu.menu_type, 'videoclip-main')
+    h.assert_equals(pref_menu.menu_type, 'videoclip-preferences')
+    -- Without the native extension, opening the panel must not register forced keys or open a modal menu.
+    local command_count = #mp.commandv_history
+    main_menu:open()
+    h.assert_equals(main_menu.menu_open, false)
+    for i = command_count + 1, #mp.commandv_history do
+        h.assert_equals(mp.commandv_history[i][3] ~= 'open-menu', true)
+    end
+
+    -- 3. Test card item and section helpers
     local lines = {
         { { text = "[s]", color = "00adee", bold = true }, { text = " start time", color = "ffffff" } },
         { { text = "[c]", color = "00adee", bold = true }, { text = " video clip", color = "ffffff" } },
@@ -1537,24 +1492,8 @@ videoclip.run_tests = function()
     h.assert_equals(find_draft(d2.id), nil)
     h.subprocess = old_sub
 
-    -- 9. Test mouse click handling on Menu
-    local click_triggered = false
-    local test_menu = Menu:new()
-    test_menu.card_bounds = { x = 20, y = 20, w = 200, h = 200 }
-    test_menu.item_bounds = {
-        { y = 50, h = 30, fn = function() click_triggered = true end }
-    }
-    local old_mouse_pos = mp.get_mouse_pos
-    mp.get_mouse_pos = function() return 50, 60 end
-    test_menu:handle_click()
-    h.assert_equals(click_triggered, true)
-
-    local closed = false
-    test_menu.close = function() closed = true end
-    mp.get_mouse_pos = function() return 500, 500 end
-    test_menu:handle_click()
-    h.assert_equals(closed, true)
-    mp.get_mouse_pos = old_mouse_pos
+    -- Native-menu navigation owns input; no forced mouse interception.
+    h.assert_equals(main_menu.menu_open, false)
 
     videoclip.reset_drafts()
 end

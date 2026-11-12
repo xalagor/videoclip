@@ -8,7 +8,6 @@ Various helper functions.
 local mp = require('mp')
 local utils = require('mp.utils')
 local this = {}
-local ass_start = mp.get_property_osd("osd-ass-cc/0")
 
 this.unpack = unpack or table.unpack
 
@@ -39,7 +38,7 @@ local function get_toast()
     return toast
 end
 
-this.notify = function(message, level, duration, link)
+this.notify = function(message, level, duration, link, key)
     level = level or 'info'
     duration = duration or 3
     if mp.msg and mp.msg[level] then
@@ -47,17 +46,14 @@ this.notify = function(message, level, duration, link)
     end
     local t = get_toast()
     if t and t.show then
-        t:show(message, level, duration, link)
+        t:show(message, level, duration, link, key)
     elseif mp.osd_message then
-        if level == "error" then
-            message = "{\\c&H7171f8&}" .. message
-        end
-        mp.osd_message(ass_start .. "{\\fs12}{\\bord0.75}" .. message, duration)
+        mp.osd_message(tostring(message or ""), duration)
     end
 end
 
-this.notify_error = function(message, level, duration)
-    this.notify(message, level or 'error', duration or 5)
+this.notify_error = function(message, level, duration, link, key)
+    this.notify(message, level or 'error', duration or 5, link, key)
 end
 
 this.subprocess = function(args, stdin)

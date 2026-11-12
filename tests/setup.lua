@@ -246,6 +246,11 @@ package.loaded['mp'] = mp_stub
 package.loaded['mp.msg'] = mp_msg_stub
 package.loaded['mp.utils'] = mp_utils_stub
 package.loaded['mp.options'] = mp_options_stub
+package.loaded['mp.assdraw'] = {
+    ass_new = function()
+        return {}
+    end,
+}
 
 local fixtures = require('test_fixtures')
 

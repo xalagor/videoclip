@@ -99,6 +99,16 @@ in the preferences dialog and dropping the files there.
 
 </details>
 
+## Native uosc notifications (optional)
+
+The native notification element requires uosc 5.12.0 and must run inside uosc's Lua runtime; loading it as a separate mpv `--script` will not register an element. With mpv stopped, run from PowerShell:
+
+```powershell
+.\install-uosc-hook.ps1 -UoscDirectory 'C:\Users\<user>\scoop\apps\mpv\current\portable_config\scripts\uosc'
+```
+
+The installer verifies the exact uosc version before changing files, backs up `main.lua`, installs `uosc-videoclip.lua` beside it, and adds a `require` at the end of uosc's main script. It does not start/restart mpv. On uosc upgrades, do not assume the hook remains compatible: rerun the installer only after confirming the installed version is supported; unsupported versions are left untouched. Restore the printed backup and remove `uosc-videoclip.lua` to uninstall the hook.
+
 ## Configuration
 
 The config file should be created by the user, if needed.
@@ -157,8 +167,8 @@ Alt+c   script-binding videoclip/videoclip-annotate
 
 ### uosc Integration & Annotation
 
-- **Compatibility**: Compatible with uosc v5.x (tested with v5.12.0) and falls back cleanly if uosc is not installed.
-- **Visual Styling**: Automatically adopts uosc font styling, dynamic scaling (`scale`, `scale_fullscreen`), color themes, and top-bar margins via `~~/script-opts/uosc.conf`.
+- **Compatibility**: Capture, preferences and annotation menus require uosc's Menu API (verified with uosc 5.12.0). The optional native notification extension has its own version-checked installer below.
+- **Native menus**: `c` opens a real uosc menu, not a separately drawn panel. uosc owns its layout, scrolling, selection, font, scale and theme. Navigate with arrows/Enter or the mouse; Escape closes the menu. Timing and capture shortcuts remain available while the capture menu is open. Preferences use native value rows and a Back action.
 - **Draft Workflow**: `Alt+c` (or pressing `Alt+c` within the videoclip menu) invokes the uosc Menu API for draft capture metadata editing (title, notes, and Content From object linking).
 
 

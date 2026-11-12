@@ -64,7 +64,7 @@ local function parse_curl_output(stdout)
     return trimmed, nil
 end
 
-local function execute_request(args, endpoint, file_path, action_name)
+local function execute_request(args, endpoint, file_path, action_name, notification_key)
     local r = h.subprocess(args)
     local body, status_code = parse_curl_output(r.stdout)
 
@@ -76,7 +76,7 @@ local function execute_request(args, endpoint, file_path, action_name)
         end
         msg.error(string.format("Anytype %s failed: could not reach endpoint %s (exit %s): %s",
             action_name, endpoint, tostring(r.status), (r.stderr or ""):gsub("%s+$", "")))
-        h.notify_error(err_text, "error", 6)
+        h.notify_error(err_text, "error", 6, nil, notification_key)
         return false, nil, status_code
     end
 
@@ -105,6 +105,7 @@ end
 -- delete_after controls whether file_path is removed upon successful completion (defaults to true).
 -- On any failure, the file is retained and its path reported in the error message.
 local function upload_to_anytype(file_path, source_url, content_from_id, delete_after, note, media_type, caption, attempt_id)
+    local notification_key = file_path and ('upload:' .. file_path) or nil
     if delete_after == nil then
         delete_after = true
     end
@@ -117,7 +118,7 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
 
     if not file_path or file_path == "" then
         msg.error("Anytype upload failed: no file path specified")
-        h.notify_error("Anytype upload failed: no file path specified", "error", 4)
+        h.notify_error("Anytype upload failed: no file path specified", "error", 4, nil, notification_key)
         return false
     end
 
@@ -181,15 +182,15 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
     end
 
     msg.info("Attempting upload via Thaumcraft daemon: " .. thaumcraft_url)
-    h.notify("Uploading media via Thaumcraft daemon...", "info", 9999)
-    local ok_daemon, daemon_out, status_daemon = execute_request(daemon_cmd, thaumcraft_url, file_path, "thaumcraft media capture")
+    h.notify("Uploading media via Thaumcraft daemon...", "info", 9999, nil, notification_key)
+    local ok_daemon, daemon_out, status_daemon = execute_request(daemon_cmd, thaumcraft_url, file_path, "thaumcraft media capture", notification_key)
     if ok_daemon and status_daemon == 200 then
         local job_id = daemon_out:match('"jobId"%s*:%s*"([^"]+)"')
         local object_id = daemon_out:match('"objectId"%s*:%s*"([^"]+)"')
         msg.info(string.format("Thaumcraft capture completed: jobId=%s, objectId=%s", job_id or "unknown", object_id or "unknown"))
         local link = string.format("anytype://object?objectId=%s&spaceId=%s", object_id or "", space_id or "")
         p.clipboard.copy(link)
-        h.notify(string.format("Captured to Anytype via Thaumcraft! Object ID: %s", (object_id and object_id:sub(1, 16) or "created")), "info", 5)
+        h.notify(string.format("Captured to Anytype via Thaumcraft! Object ID: %s", (object_id and object_id:sub(1, 16) or "created")), "info", 5, link, notification_key)
         if delete_after then
             local deleted, err = os.remove(file_path)
             if not deleted then
@@ -212,12 +213,12 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
         local err_msg = "Anytype config missing: set " .. table.concat(missing, " and ")
         err_msg = err_msg .. string.format("\nFile kept: %s", file_path)
         msg.error(err_msg)
-        h.notify_error(err_msg, "error", 6)
+        h.notify_error(err_msg, "error", 6, nil, notification_key)
         return false
     end
 
     log_endpoint_once(endpoint)
-    h.notify("Uploading to Anytype via REST API...", "info", 9999)
+    h.notify("Uploading to Anytype via REST API...", "info", 9999, nil, notification_key)
 
     local headers = {
         "-H", "Authorization: Bearer " .. api_key,
@@ -238,7 +239,7 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
     table.insert(upload_cmd, "-F")
     table.insert(upload_cmd, "file=@" .. file_path)
 
-    local ok_upload, upload_out, _ = execute_request(upload_cmd, endpoint, file_path, "file upload")
+    local ok_upload, upload_out, _ = execute_request(upload_cmd, endpoint, file_path, "file upload", notification_key)
     if not ok_upload then
         return false
     end
@@ -248,7 +249,7 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
     if not file_id then
         local err_msg = string.format("Anytype file upload failed: invalid response\nFile kept: %s", file_path)
         msg.error(string.format("Anytype file upload invalid response: %s", upload_out))
-        h.notify_error(err_msg, "error", 6)
+        h.notify_error(err_msg, "error", 6, nil, notification_key)
         return false
     end
 
@@ -298,7 +299,7 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
     table.insert(create_cmd, "-d")
     table.insert(create_cmd, obj_body)
 
-    local ok_create, create_out, status_create = execute_request(create_cmd, endpoint, file_path, "object creation")
+    local ok_create, create_out, status_create = execute_request(create_cmd, endpoint, file_path, "object creation", notification_key)
     if not ok_create then
         return false
     end
@@ -308,7 +309,7 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
     if not object_id then
         local err_msg = string.format("Anytype Clip creation failed: invalid response\nFile kept: %s", file_path)
         msg.error(string.format("Anytype Clip creation invalid response: %s", create_out))
-        h.notify_error(err_msg, "error", 6)
+        h.notify_error(err_msg, "error", 6, nil, notification_key)
         return false
     end
 
@@ -355,9 +356,9 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
     local link = string.format("anytype://object?objectId=%s&spaceId=%s", object_id, space_id)
     local cb = p.clipboard.copy(link)
     if cb and cb.status ~= 0 then
-        h.notify("Uploaded to Anytype!\nFailed to copy link to clipboard.", "warn", 4)
+        h.notify("Uploaded to Anytype!\nFailed to copy link to clipboard.", "warn", 4, link, notification_key)
     else
-        h.notify("Uploaded to Anytype!\nLink copied to clipboard.", "info", 4)
+        h.notify("Uploaded to Anytype!\nLink copied to clipboard.", "info", 4, link, notification_key)
     end
 
     -- Delete local file only on complete success

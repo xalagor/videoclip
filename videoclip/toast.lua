@@ -1,156 +1,66 @@
--- toast.lua: Compact corner cards for notifications
+-- Adapter for the optional, native uosc Videoclip notification element.
+-- It deliberately creates no ASS overlay: all presentation belongs to uosc.
 local mp = require('mp')
+local utils = require('mp.utils')
 
-local Toast = {
-    queue = {},
-    max_queue = 4,
-    overlay = nil,
-    timer = nil,
-    enabled = true,
-}
+local Toast = { enabled = true, warned = false }
+local PROTOCOL = 'videoclip-uosc-notify-v1'
+local READY = 'videoclip-uosc-ready-v1'
+local REQUEST = 'videoclip-uosc-capabilities-v1'
+local ready = false
+local pending = {}
 
-local ICONS = {
-    info = "✓ ",
-    warn = "! ",
-    error = "✕ ",
-}
-
-local COLORS = {
-    info_border = "4caf50", -- Green
-    warn_border = "ff9800", -- Orange
-    error_border = "f44336", -- Red
-    bg = "1a1a1a",
-    text = "ffffff",
-    dim = "aaaaaa",
-}
-
-local function bgr(hex)
-    hex = tostring(hex):gsub('#', '')
-    if #hex ~= 6 then return "ffffff" end
-    return hex:sub(5, 6) .. hex:sub(3, 4) .. hex:sub(1, 2)
+local function send(item)
+    mp.commandv('script-message-to', 'uosc', PROTOCOL, utils.format_json(item))
 end
 
-function Toast:init()
-    if not self.overlay and mp.create_osd_overlay then
-        self.overlay = mp.create_osd_overlay('ass-events')
+mp.register_script_message(READY, function(version)
+    ready = version == '1'
+    if ready then
+        for _, entry in ipairs(pending) do
+            if entry.timer then entry.timer:kill() end
+            send(entry.item)
+        end
+        pending = {}
     end
-end
+end)
+-- The reply listener is installed before asking, avoiding the startup broadcast race.
+mp.commandv('script-message-to', 'uosc', REQUEST)
 
-function Toast:show(message, level, duration, link)
-    self:init()
-    level = level or 'info'
-    duration = duration or 3.5
-    local now = mp.get_time and mp.get_time() or os.time()
-
+function Toast:show(message, level, duration, link, key)
     local item = {
-        id = tostring(now) .. "_" .. tostring(#self.queue + 1),
-        message = message or "",
-        level = level,
-        expires_at = now + duration,
-        link = link,
+        message = tostring(message or ''),
+        level = level or 'info',
+        duration = math.max(0.5, math.min(15, tonumber(duration) or 3.5)),
+        link = type(link) == 'string' and link or '',
+        key = type(key) == 'string' and key or nil,
     }
-
-    table.insert(self.queue, item)
-    while #self.queue > self.max_queue do
-        table.remove(self.queue, 1)
+    if ready then
+        send(item)
+        return true
     end
-
-    self:render()
-
-    if not self.timer and mp.add_timeout then
-        self.timer = mp.add_periodic_timer(0.5, function()
-            self:on_tick()
+    mp.commandv('script-message-to', 'uosc', REQUEST)
+    if mp.add_timeout then
+        local entry = { item = item }
+        entry.timer = mp.add_timeout(0.5, function()
+            if ready then return end
+            if mp.osd_message then mp.osd_message(item.message, item.duration) end
+            for i, queued in ipairs(pending) do if queued == entry then table.remove(pending, i); break end end
         end)
+        pending[#pending + 1] = entry
+        return false
     end
-end
-
-function Toast:on_tick()
-    local now = mp.get_time and mp.get_time() or os.time()
-    local i = 1
-    local changed = false
-    while i <= #self.queue do
-        if self.queue[i].expires_at <= now then
-            table.remove(self.queue, i)
-            changed = true
-        else
-            i = i + 1
-        end
+    if not self.warned then
+        self.warned = true
+        mp.msg.warn('[videoclip] native uosc notification extension unavailable; using plain mpv OSD')
     end
-
-    if changed then
-        self:render()
-    end
-
-    if #self.queue == 0 and self.timer then
-        self.timer:kill()
-        self.timer = nil
-    end
-end
-
-function Toast:render()
-    if not self.overlay then return end
-    if #self.queue == 0 then
-        self.overlay.data = ""
-        self.overlay:update()
-        return
-    end
-
-    local width, height = 1920, 1080
-    if mp.get_osd_size then
-        local w, h = mp.get_osd_size()
-        if w and w > 0 then width, height = w, h end
-    end
-
-    local tags = {}
-    local card_width = 320
-    local card_height = 54
-    local margin_x = 24
-    local start_y = 30
-    local spacing = 10
-
-    for idx, item in ipairs(self.queue) do
-        local y = start_y + (idx - 1) * (card_height + spacing)
-        local x = width - margin_x - card_width
-
-        -- 1. Background card with filled box
-        local borderColor = COLORS[item.level .. "_border"] or COLORS.info_border
-        table.insert(tags, string.format(
-            "{\\an7\\pos(%d,%d)\\bord1.5\\3c&H%s&\\1c&H%s&\\1a&H20&\\p1}m 0 0 l %d 0 l %d %d l 0 %d{\\p0}",
-            x, y, bgr(borderColor), bgr(COLORS.bg), card_width, card_width, card_height, card_height
-        ))
-
-        -- 2. Icon and Text content
-        local icon = ICONS[item.level] or ICONS.info
-        local text_x = x + 12
-        local text_y = y + 10
-        -- Shorten multi-line or long messages
-        local display_text = item.message:gsub("\n", " "):sub(1, 70)
-        table.insert(tags, string.format(
-            "{\\an7\\pos(%d,%d)\\fs15\\bord0\\shad0\\1c&H%s&}%s{\\1c&H%s&}%s",
-            text_x, text_y, bgr(borderColor), icon, bgr(COLORS.text), display_text
-        ))
-
-        if item.link and item.link ~= "" then
-            table.insert(tags, string.format(
-                "{\\an7\\pos(%d,%d)\\fs11\\bord0\\shad0\\1c&H%s&}[Link Copied]",
-                text_x + 18, text_y + 22, bgr(COLORS.dim)
-            ))
-        end
-    end
-
-    self.overlay.data = table.concat(tags, "\n")
-    self.overlay:update()
+    if mp.osd_message then mp.osd_message(item.message, item.duration) end
+    return false
 end
 
 function Toast:clear()
-    self.queue = {}
-    if self.overlay then
-        self.overlay.data = ""
-        self.overlay:update()
-    end
-    if self.timer then
-        self.timer:kill()
-        self.timer = nil
+    if ready then
+        mp.commandv('script-message-to', 'uosc', 'videoclip-uosc-clear-v1')
     end
 end
 
