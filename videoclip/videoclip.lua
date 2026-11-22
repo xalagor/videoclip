@@ -545,43 +545,90 @@ Menu.__index = Menu
 
 local main_menu, pref_menu
 local panel_extension_ready = false
+local pending_panel_open = nil
+local panel_retry_timer = nil
+local function request_panel_capability()
+    mp.commandv('script-message-to', 'uosc', 'videoclip-uosc-panel-capabilities-v1')
+end
+local function cancel_panel_retry()
+    if panel_retry_timer then panel_retry_timer:kill(); panel_retry_timer = nil end
+    pending_panel_open = nil
+end
+local function retry_panel_open(attempts)
+    if not pending_panel_open then return end
+    if attempts <= 0 then
+        cancel_panel_retry()
+        local message = 'Videoclip panel unavailable: install or update the uosc extension, then restart mpv.'
+        mp.msg.warn(message)
+        mp.osd_message(message, 4)
+        return
+    end
+    request_panel_capability()
+    panel_retry_timer = mp.add_timeout(0.2, function()
+        panel_retry_timer = nil
+        retry_panel_open(attempts - 1)
+    end)
+end
 
 function Menu:new(parent, menu_type)
     return setmetatable({ parent = parent, menu_type = menu_type, keybindings = {}, menu_open = false, generation = 0 }, self)
 end
 
+local function binding_name(menu, key)
+    return 'videoclip-' .. menu.menu_type .. '-' .. key
+end
+
+function Menu:release_keys()
+    if not self.menu_open then return end
+    self.menu_open = false
+    for _, binding in ipairs(self.keybindings) do
+        mp.remove_key_binding(binding_name(self, binding.key))
+    end
+end
+
 local function menu_closed(menu_type, generation)
-    local menu = menu_type == (main_menu and main_menu.menu_type) and main_menu or (menu_type == (pref_menu and pref_menu.menu_type) and pref_menu or nil)
-    if not menu or tostring(menu.generation) ~= tostring(generation) then return end
-    menu.menu_open = false
-    for _, binding in ipairs(menu.keybindings) do
-        mp.remove_key_binding('videoclip-' .. menu.menu_type .. '-' .. binding.key)
+    for _, menu in ipairs({ main_menu, pref_menu }) do
+        if menu.menu_type == menu_type and tostring(menu.generation) == generation then
+            menu:release_keys()
+            return
+        end
     end
 end
 
 function Menu:open()
     if not panel_extension_ready then
-        mp.msg.warn('[videoclip] uosc native panel unavailable; enable the videoclip uosc extension')
+        cancel_panel_retry()
+        pending_panel_open = self
+        retry_panel_open(10)
         return
     end
-    if not panel_extension_ready then
-        mp.msg.warn('[videoclip] uosc native panel unavailable; enable the videoclip uosc extension')
-        return
-    end
+    cancel_panel_retry()
     for _, menu in ipairs({ main_menu, pref_menu }) do
-        if menu and menu.menu_open and menu ~= self then menu:close() end
+        if menu ~= self and menu.menu_open then menu:close() end
     end
-    self.generation = self.generation + 1
-    self.menu_open = true
+    if not self.menu_open then
+        self.generation = self.generation + 1
+        self.menu_open = true
+        for _, binding in ipairs(self.keybindings) do
+            if binding.key ~= '' then
+                mp.add_forced_key_binding(binding.key, binding_name(self, binding.key), function()
+                    if self.menu_open then binding.fn() end
+                end)
+            end
+        end
+    end
     self:update(true)
 end
 
 function Menu:close()
-    self.menu_open = false
+    if pending_panel_open == self then cancel_panel_retry() end
+    if not self.menu_open then return end
+    self:release_keys()
     mp.commandv('script-message-to', 'uosc', 'videoclip-uosc-panel-v1', utils.format_json({open=false, rows={}}))
 end
 
 function Menu:show(menu, opening)
+    if not self.menu_open then return end
     local rows = {}
     for _, item in ipairs(menu.items or {}) do
         local value = item.value
@@ -590,9 +637,9 @@ function Menu:show(menu, opening)
             local expected = self == pref_menu and 'preferences-action' or 'main-action'
             if value[3] == expected and type(value[4]) == 'string' then action = value[4] end
         end
-        if action then rows[#rows + 1] = {title=item.title or '', action=action} end
+        if action then rows[#rows + 1] = {title=item.title or '', action=action, hint=item.key} end
     end
-    mp.commandv('script-message-to', 'uosc', 'videoclip-uosc-panel-v1', utils.format_json({open=true, title=menu.title, rows=rows}))
+    mp.commandv('script-message-to', 'uosc', 'videoclip-uosc-panel-v1', utils.format_json({open=true, title=menu.title, rows=rows, menu_type=self.menu_type, generation=self.generation}))
 end
 
 ------------------------------------------------------------
@@ -617,15 +664,17 @@ end
 
 local drafts = {}
 local active_draft_id = nil
+local draft_sequence = 0
 
 local function generate_draft_id()
     local now = os.time()
-    return string.format("draft_%d_%d", now, #drafts + 1)
+    draft_sequence = draft_sequence + 1
+    return string.format("draft_%d_%d", now, draft_sequence)
 end
 
 local function generate_attempt_id()
     local now = os.time()
-    return string.format("att_%d_%04d", now, math.random(1000, 9999))
+    return string.format("att_%d_%d_%04d", now, draft_sequence, math.random(1000, 9999))
 end
 
 local function find_draft(draft_id)
@@ -686,8 +735,28 @@ local function create_draft(kind, file_path, source_url, title)
     return draft
 end
 
+local function capture_pending_screenshot(mode)
+    local context = {
+        source_url = encoder.get_youtube_url(),
+        title = h.clean_forbidden_characters(mp.get_property('media-title', 'clip')),
+        timestamp = mp.get_property_number('time-pos') or 0,
+    }
+    if not context.title or context.title == '' then context.title = 'clip' end
+    encoder.extract_screenshot(mode, function(file_path)
+        if type(file_path) ~= 'string' or file_path == '' then return end
+        local draft = create_draft('screenshot', file_path, context.source_url, context.title)
+        -- Preserve an intentionally absent URL too; never infer context after capture.
+        draft.source_url, draft.timestamp = context.source_url, context.timestamp
+        draft.pending_screenshot = true
+        h.notify('Screenshot saved: ' .. file_path .. ' (pending explicit upload)', 'info', 2)
+    end)
+end
+
 local function open_draft_menu(draft)
     if not draft then return end
+    cancel_panel_retry()
+    if main_menu and main_menu.menu_open then main_menu:close() end
+    if pref_menu and pref_menu.menu_open then pref_menu:close() end
     active_draft_id = draft.id
 
     local items = {
@@ -867,30 +936,40 @@ local function handle_clear_source(draft_id)
 end
 
 local function handle_submit_draft(draft_id)
-    local draft = remove_draft(draft_id)
+    local draft = find_draft(draft_id)
     if not draft then
         h.notify_error("Draft not found: " .. tostring(draft_id), "error", 3)
         return false
     end
-
+    if draft.pending_screenshot then
+        local info = utils.file_info(draft.file_path)
+        if not info or not info.is_file or type(info.size) ~= 'number' or info.size <= 0 then
+            h.notify_error('Pending screenshot file is unavailable; no upload attempted.', 'warn', 3)
+            return false
+        end
+    end
+    if draft.status == 'submitting' then return false end
+    draft.status = 'submitting'
     mp.commandv("script-message-to", "uosc", "close-menu", "videoclip-annotate")
-
     local media_type = draft.kind == "audio" and "audio" or (draft.kind == "screenshot" and "image" or "video")
-
-    return anytype_upload.upload_to_anytype(
-        draft.file_path,
-        draft.source_url,
-        draft.content_from_id,
-        true,
-        draft.note,
-        media_type,
-        draft.title,
-        draft.attempt_id
-    )
+    local ok, submitted = pcall(anytype_upload.upload_to_anytype,
+        draft.file_path, draft.source_url, draft.content_from_id,
+        not draft.pending_screenshot, draft.note, media_type, draft.title, draft.attempt_id)
+    if ok and submitted == true then
+        draft.status = 'submitted'
+        remove_draft(draft_id)
+        return true
+    end
+    draft.status = 'failed'
+    if not ok then h.notify_error('Upload failed; local file and retry identity retained.', 'error', 4) end
+    return false
 end
 
 local function handle_cancel_draft(draft_id)
-    local draft = remove_draft(draft_id)
+    local draft = find_draft(draft_id)
+    if draft and draft.status == 'submitting' then return false end
+    if draft and draft.pending_screenshot then draft.status = 'draft'
+    else draft = remove_draft(draft_id) end
     if not draft then return false end
 
     mp.commandv("script-message-to", "uosc", "close-menu", "videoclip-annotate")
@@ -934,6 +1013,9 @@ local function handle_pick_draft()
 end
 
 local function handle_annotate_command(mode)
+    cancel_panel_retry()
+    if main_menu and main_menu.menu_open then main_menu:close() end
+    if pref_menu and pref_menu.menu_open then pref_menu:close() end
     if #drafts > 0 then
         open_draft_menu(drafts[#drafts])
     else
@@ -988,6 +1070,7 @@ main_menu.keybindings = {
     { key = 'a', fn = function()
         main_menu:create_clip('audio')
     end },
+    { key = 'u', fn = function() main_menu:upload_pending_screenshot() end },
     { key = 'x', fn = function()
         main_menu:create_clip('video', true)
     end },
@@ -1071,11 +1154,18 @@ end
 
 function main_menu:take_screenshot()
     self:close()
-    encoder.extract_screenshot("video", function(file_path)
-        if config.upload_dest == 'anytype' then
-            anytype_upload.upload_to_anytype(file_path, encoder.get_youtube_url(), nil)
+    capture_pending_screenshot('video')
+end
+
+function main_menu:upload_pending_screenshot()
+    for i = #drafts, 1, -1 do
+        if drafts[i].pending_screenshot then
+            self:close()
+            return handle_submit_draft(drafts[i].id)
         end
-    end)
+    end
+    h.notify_error('No pending screenshot; capture locally first.', 'warn', 2)
+    return false
 end
 
 function main_menu:start_crop()
@@ -1094,8 +1184,11 @@ end
 
 function main_menu:update(opening)
     local items = {}
-    local function add(title, hint, action)
-        items[#items + 1] = { title = title, hint = hint, value = { 'script-message-to', 'videoclip', 'main-action', action } }
+    local keys = {start='s', ['end']='e', reset='r', video='c', ['video-fullhd']='C', audio='a',
+        screenshot='f', ['upload-screenshot']='u', upload='x', annotate=config.annotation_binding,
+        crop='k', ['clear-crop']='d', preferences='p', streamable='o'}
+    local function add(title, _, action)
+        items[#items + 1] = {title=title, key=keys[action], value={'script-message-to', 'videoclip', 'main-action', action}}
     end
     local function heading(title)
         items[#items + 1] = { title = title, selectable = false, muted = true }
@@ -1109,7 +1202,8 @@ function main_menu:update(opening)
     add('Video clip', 'Create video clip', 'video')
     add('Video clip 1080p', 'Create 1080p video clip', 'video-fullhd')
     add('Audio clip', 'Create audio clip', 'audio')
-    add('Screenshot', 'Capture a screenshot', 'screenshot')
+    add('Screenshot', 'Capture locally', 'screenshot')
+    add('Upload pending screenshot', 'Existing local capture only', 'upload-screenshot')
     add('Upload video clip', 'Destination: ' .. fmt_upload_dest(), 'upload')
     add('Annotate capture', config.annotation_binding or 'Alt+c', 'annotate')
     heading('CROP')
@@ -1178,7 +1272,7 @@ pref_menu.keybindings = {
         pref_menu:save()
     end },
     { key = 'q', fn = function() main_menu:open() end },
-    { key = 'ESC', fn = function() main_menu:open() end }
+    { key = 'ESC', fn = function() pref_menu:close() end }
 }
 
 -- Select the entry that matches the current config value, so the card always
@@ -1268,8 +1362,11 @@ end
 function pref_menu:update(opening)
     self:sync_from_config()
     local items = {}
-    local function add(title, hint, action)
-        items[#items + 1] = { title = title, hint = hint, value = { 'script-message-to', 'videoclip', 'preferences-action', action } }
+    local keys = {resolution='r', ['video-format']='f', ['audio-format']='a', ['video-bitrate']='b',
+        ['audio-bitrate']='B', mute='m', subtitles='e', destination='u', expiration='z', save='s', back='q'}
+    local function add(title, description, action)
+        if action ~= 'back' and action ~= 'save' then title = title .. ': ' .. tostring(description) end
+        items[#items + 1] = {title=title, key=keys[action], value={'script-message-to', 'videoclip', 'preferences-action', action}}
     end
     add('Video resolution', self:get_selected_resolution(), 'resolution')
     add('Video format', config.video_format, 'video-format')
@@ -1314,11 +1411,20 @@ end)()
 mp.register_event("file-loaded", main)
 
 mp.register_script_message('menu-closed', menu_closed)
-mp.register_script_message('videoclip-uosc-panel-ready-v1', function(version) panel_extension_ready = version == '1' end)
-mp.commandv('script-message-to', 'uosc', 'videoclip-uosc-panel-capabilities-v1')
+mp.register_script_message('videoclip-uosc-panel-ready-v1', function(version)
+    panel_extension_ready = version == '1'
+    if panel_extension_ready then
+        if pending_panel_open then pending_panel_open:open() end
+    else
+        cancel_panel_retry()
+        main_menu:release_keys()
+        pref_menu:release_keys()
+    end
+end)
+request_panel_capability()
 mp.register_script_message('panel-closed', function()
-    if main_menu then main_menu.menu_open = false end
-    if pref_menu then pref_menu.menu_open = false end
+    main_menu:release_keys()
+    pref_menu:release_keys()
 end)
 mp.register_script_message('panel-action', function(action)
     if not main_menu.menu_open and not pref_menu.menu_open then return end
@@ -1334,6 +1440,7 @@ mp.register_script_message('main-action', function(action)
         ['video-fullhd'] = function() main_menu:create_clip('video-fullhd') end,
         audio = function() main_menu:create_clip('audio') end,
         screenshot = function() main_menu:take_screenshot() end,
+        ['upload-screenshot'] = function() main_menu:upload_pending_screenshot() end,
         upload = function() main_menu:create_clip('video', true) end,
         annotate = function()
             if main_menu.timings.start or main_menu.timings['end'] then main_menu:create_annotated_clip('video')
@@ -1365,9 +1472,7 @@ end)
 
 mp.register_script_message("videoclip-screenshot", function(mode)
     mode = (mode and mode ~= "") and mode or "video"
-    encoder.extract_screenshot(mode, function(file_path)
-        anytype_upload.upload_to_anytype(file_path, encoder.get_youtube_url(), nil)
-    end)
+    capture_pending_screenshot(mode)
 end)
 
 mp.register_script_message("videoclip-annotate", handle_annotate_command)
@@ -1426,6 +1531,39 @@ videoclip.run_tests = function()
         h.assert_equals(mp.commandv_history[i][3] ~= 'open-menu', true)
     end
 
+    -- Local screenshot entry points must never cross an upload/HTTP seam.
+    local old_extract = encoder.extract_screenshot
+    local old_upload = anytype_upload.upload_to_anytype
+    local old_process = h.subprocess
+    local old_notify = h.notify
+    local old_dest = config.upload_dest
+    local modes, uploads, requests, notices = {}, 0, 0, 0
+    encoder.extract_screenshot = function(mode, callback)
+        modes[#modes + 1] = mode
+        callback("/tmp/local-screen.png")
+    end
+    anytype_upload.upload_to_anytype = function() uploads = uploads + 1 end
+    h.subprocess = function() requests = requests + 1; return { status = 0, stdout = '' } end
+    h.notify = function(message) notices = notices + 1 end
+    config.upload_dest = 'anytype'
+    local ok, err = pcall(function()
+        main_menu:take_screenshot()
+        for _, mode in ipairs({ 'video', 'subtitles', 'window' }) do
+            mp.script_messages['videoclip-screenshot'](mode)
+        end
+        mp.script_messages['videoclip-screenshot']('')
+        h.assert_equals(table.concat(modes, ','), 'video,video,subtitles,window,video')
+        h.assert_equals(uploads, 0)
+        h.assert_equals(requests, 0)
+        h.assert_equals(notices, 5)
+    end)
+    encoder.extract_screenshot = old_extract
+    anytype_upload.upload_to_anytype = old_upload
+    h.subprocess = old_process
+    h.notify = old_notify
+    config.upload_dest = old_dest
+    if not ok then error(err) end
+
     -- 3. Test card item and section helpers
     local lines = {
         { { text = "[s]", color = "00adee", bold = true }, { text = " start time", color = "ffffff" } },
@@ -1448,6 +1586,125 @@ videoclip.run_tests = function()
     card_item(test_lines, "Alt+c", "annotate capture", "hint")
     h.assert_equals(#test_lines >= 2, true)
     h.assert_equals(test_lines[#test_lines][1].text, "[Alt+c]")
+
+    -- Explicit pending screenshot submission uses the saved file/context once.
+    videoclip.reset_drafts()
+    local saved_extract, saved_upload = encoder.extract_screenshot, anytype_upload.upload_to_anytype
+    local saved_url = encoder.get_youtube_url
+    local saved_info = utils.file_info
+    local file_available = true
+    utils.file_info = function(path)
+        if file_available and path == '/tmp/pending-local.png' then return {is_file=true, size=1} end
+        return nil
+    end
+    local old_title, old_time = mp.get_property('media-title'), mp.get_property('time-pos')
+    local callback, captures, uploads, attempts = nil, 0, 0, {}
+    encoder.extract_screenshot = function(mode, done) captures = captures + 1; callback = done end
+    encoder.get_youtube_url = function() return 'https://capture.test/before' end
+    mp.set_property('media-title', 'Before capture')
+    mp.set_property('time-pos', 17)
+    local pending_ok, pending_err = pcall(function()
+        h.assert_equals(main_menu:upload_pending_screenshot(), false)
+        main_menu:take_screenshot()
+        encoder.get_youtube_url = function() return 'https://capture.test/after' end
+        mp.set_property('media-title', 'After capture')
+        mp.set_property('time-pos', 99)
+        callback('/tmp/pending-local.png')
+        local pending = get_newest_draft()
+        h.assert_equals(pending.file_path, '/tmp/pending-local.png')
+        h.assert_equals(pending.source_url, 'https://capture.test/before')
+        h.assert_equals(pending.title, 'Before capture')
+        h.assert_equals(pending.timestamp, 17)
+        h.assert_equals(handle_cancel_draft(pending.id), true)
+        h.assert_equals(find_draft(pending.id), pending)
+        anytype_upload.upload_to_anytype = function() error('simulated transport exception') end
+        h.assert_equals(main_menu:upload_pending_screenshot(), false)
+        h.assert_equals(find_draft(pending.id), pending)
+        anytype_upload.upload_to_anytype = function(path, url, _, delete_after, _, kind, title, attempt)
+            uploads = uploads + 1
+            attempts[#attempts + 1] = attempt
+            h.assert_equals(path, pending.file_path)
+            h.assert_equals(url, pending.source_url)
+            h.assert_equals(kind, 'image')
+            h.assert_equals(delete_after, false)
+            h.assert_equals(main_menu:upload_pending_screenshot(), false) -- in-flight duplicate
+            h.assert_equals(handle_cancel_draft(pending.id), false)
+            return uploads > 1
+        end
+        file_available = false
+        h.assert_equals(main_menu:upload_pending_screenshot(), false)
+        h.assert_equals(uploads, 0)
+        file_available = true
+        h.assert_equals(main_menu:upload_pending_screenshot(), false)
+        h.assert_equals(find_draft(pending.id), pending)
+        h.assert_equals(main_menu:upload_pending_screenshot(), true)
+        h.assert_equals(find_draft(pending.id), nil)
+        h.assert_equals(main_menu:upload_pending_screenshot(), false)
+        h.assert_equals(captures, 1)
+        h.assert_equals(uploads, 2)
+        h.assert_equals(attempts[1], attempts[2])
+    end)
+    encoder.extract_screenshot, anytype_upload.upload_to_anytype = saved_extract, saved_upload
+    encoder.get_youtube_url = saved_url
+    utils.file_info = saved_info
+    mp.set_property('media-title', old_title)
+    mp.set_property('time-pos', old_time)
+    videoclip.reset_drafts()
+    if not pending_ok then error(pending_err) end
+
+    -- The screenshot upload key exists only while the main menu owns focus.
+    local old_add_key, old_remove_key = mp.add_forced_key_binding, mp.remove_key_binding
+    local bound = {}
+    mp.add_forced_key_binding = function(key, name, callback) bound[name] = {key=key, callback=callback} end
+    mp.remove_key_binding = function(name) bound[name] = nil end
+    local key_ok, key_err = pcall(function()
+        mp.script_messages['videoclip-uosc-panel-ready-v1']('0')
+        main_menu:open()
+        h.assert_equals(main_menu.menu_open, false)
+        h.assert_equals(mp.commandv_history[#mp.commandv_history][3], 'videoclip-uosc-panel-capabilities-v1')
+        mp.script_messages['videoclip-uosc-panel-ready-v1']('1')
+        mp._run_timers()
+        h.assert_equals(main_menu.menu_open, true)
+        h.assert_equals(bound['videoclip-videoclip-main-u'].key, 'u')
+        h.assert_equals(bound['videoclip-videoclip-main-s'] ~= nil, true)
+        h.assert_equals(bound['videoclip-videoclip-main-ESC'] ~= nil, true)
+        local payload = mp.commandv_history[#mp.commandv_history][4]
+        h.assert_equals(payload:find('"hint":"u"', 1, true) ~= nil, true)
+        h.assert_equals(payload:find('"hint":"x"', 1, true) ~= nil, true)
+        bound['videoclip-videoclip-main-ESC'].callback()
+        h.assert_equals(next(bound), nil)
+        h.assert_equals(bound['videoclip-videoclip-main-u'], nil)
+        main_menu:open()
+        mp.script_messages['menu-closed'](main_menu.menu_type, tostring(main_menu.generation - 1))
+        h.assert_equals(main_menu.menu_open, true)
+        mp.script_messages['menu-closed'](main_menu.menu_type, tostring(main_menu.generation))
+        h.assert_equals(next(bound), nil)
+        h.assert_equals(bound['videoclip-videoclip-main-u'], nil)
+        main_menu:open()
+        pref_menu:open()
+        h.assert_equals(bound['videoclip-videoclip-main-u'], nil)
+        h.assert_equals(bound['videoclip-videoclip-preferences-u'].key, 'u')
+        bound['videoclip-videoclip-preferences-ESC'].callback()
+        h.assert_equals(next(bound), nil)
+        main_menu:open()
+        local draft = create_draft('screenshot', '/tmp/annotation.png')
+        open_draft_menu(draft)
+        h.assert_equals(next(bound), nil)
+        videoclip.reset_drafts()
+        main_menu:open()
+        mp.script_messages['videoclip-uosc-panel-ready-v1']('0')
+        h.assert_equals(next(bound), nil)
+        main_menu:open()
+        open_draft_menu(draft)
+        mp.script_messages['videoclip-uosc-panel-ready-v1']('1')
+        mp._run_timers()
+        h.assert_equals(next(bound), nil)
+    end)
+    main_menu:close()
+    pref_menu:close()
+    mp.script_messages['videoclip-uosc-panel-ready-v1']('0')
+    mp.add_forced_key_binding, mp.remove_key_binding = old_add_key, old_remove_key
+    if not key_ok then error(key_err) end
 
     -- 4. Test draft lifecycle: create, find, isolate
     videoclip.reset_drafts()
@@ -1485,7 +1742,7 @@ videoclip.run_tests = function()
     -- 8. Test draft submit
     local old_sub = h.subprocess
     h.subprocess = function(cmd)
-        return { status = 0, stdout = '{"jobId":"j1","objectId":"obj_draft_123"}\n200', stderr = '' }
+        return { status = 0, stdout = '{"jobId":"j1","status":"completed","objectId":"obj_draft_123"}\n200', stderr = '' }
     end
     local submit_ok = handle_submit_draft(d2.id)
     h.assert_equals(submit_ok, true)

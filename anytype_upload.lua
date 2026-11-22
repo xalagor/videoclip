@@ -6,45 +6,19 @@ local h = require 'helpers'
 local p = require 'platform'
 
 local anytype_upload = {}
-local logged_endpoint = false
 
 local function get_config()
     local config = {
-        anytype_api_url = 'http://127.0.0.1:31009',
         thaumcraft_url = 'http://127.0.0.1:31100/api/v1/capture/media',
-        anytype_api_key = '',
         anytype_space_id = '',
-        anytype_version = '2025-11-08',
     }
     require('mp.options').read_options(config, "videoclip")
     return config
 end
 
--- Resolve endpoint, key, and space id.
--- Endpoint comes only from anytype_api_url option (default http://127.0.0.1:31009), never from ANYTYPE_API_URL.
--- Key and space id prefer environment variables first, then configuration options.
-local function resolve_anytype_config(cfg)
-    cfg = cfg or get_config()
-    local endpoint = (cfg.anytype_api_url and cfg.anytype_api_url ~= '') and cfg.anytype_api_url or 'http://127.0.0.1:31009'
-    endpoint = endpoint:gsub("/+$", "")
-
-    local env_key = os.getenv("ANYTYPE_API_KEY")
-    if not env_key or env_key == '' then
-        env_key = os.getenv("ANYTYPE_APP_KEY")
-    end
-    local api_key = (env_key and env_key ~= '') and env_key or (cfg.anytype_api_key or '')
-
-    local env_space_id = os.getenv("ANYTYPE_SPACE_ID")
-    local space_id = (env_space_id and env_space_id ~= '') and env_space_id or (cfg.anytype_space_id or '')
-
-    return endpoint, api_key, space_id
-end
-
-local function log_endpoint_once(endpoint)
-    if not logged_endpoint then
-        msg.info(string.format("Resolved Anytype endpoint: %s", endpoint))
-        logged_endpoint = true
-    end
+local function resolve_space_id(cfg)
+    local env_space_id = os.getenv('ANYTYPE_SPACE_ID')
+    return (env_space_id and env_space_id ~= '') and env_space_id or cfg.anytype_space_id
 end
 
 -- Parse curl output formatted with --write-out "\n%{http_code}"
@@ -68,33 +42,29 @@ local function execute_request(args, endpoint, file_path, action_name, notificat
     local r = h.subprocess(args)
     local body, status_code = parse_curl_output(r.stdout)
 
-    -- Case 1: curl failed to connect (unreachable endpoint / network failure)
-    if r.status ~= 0 and (not status_code or status_code == 0) then
+    -- A failed transfer cannot certify a response, even if headers already arrived.
+    if r.status ~= 0 then
         local err_text = string.format("Could not reach Anytype endpoint %s", endpoint)
         if file_path then
             err_text = err_text .. string.format("\nFile kept: %s", file_path)
         end
-        msg.error(string.format("Anytype %s failed: could not reach endpoint %s (exit %s): %s",
-            action_name, endpoint, tostring(r.status), (r.stderr or ""):gsub("%s+$", "")))
+        msg.error(string.format("Anytype %s request failed (curl exit %s)", action_name, tostring(r.status)))
         h.notify_error(err_text, "error", 6, nil, notification_key)
         return false, nil, status_code
     end
 
     -- Case 2: HTTP status is not 2xx
     if not status_code or status_code < 200 or status_code >= 300 then
-        local api_msg = body:match('"message"%s*:%s*"([^"]+)"')
-        local detail = api_msg and string.format("HTTP %d: %s", status_code or 0, api_msg)
-            or string.format("HTTP %d", status_code or 0)
+        local detail = status_code and string.format("HTTP %d", status_code) or "missing HTTP status"
+        if status_code == 501 and action_name == "thaumcraft media capture" then
+            detail = "Thaumcraft does not support this capture request (HTTP 501)"
+        end
         local err_text = string.format("Anytype %s failed: %s", action_name, detail)
         if file_path then
             err_text = err_text .. string.format("\nFile kept: %s", file_path)
         end
-        msg.error(string.format("Anytype %s failed (HTTP %s). Response body: %s",
-            action_name, tostring(status_code), body))
-        if r.stderr and r.stderr ~= "" then
-            msg.error(string.format("Anytype %s stderr: %s", action_name, (r.stderr or ""):gsub("%s+$", "")))
-        end
-        h.notify_error(err_text, "error", 6)
+        msg.error(err_text)
+        h.notify_error(err_text, "error", 6, nil, notification_key)
         return false, body, status_code
     end
 
@@ -102,20 +72,9 @@ local function execute_request(args, endpoint, file_path, action_name, notificat
 end
 
 -- Upload media file and create a Clip object in Anytype.
--- delete_after controls whether file_path is removed upon successful completion (defaults to true).
--- On any failure, the file is retained and its path reported in the error message.
-local function upload_to_anytype(file_path, source_url, content_from_id, delete_after, note, media_type, caption, attempt_id)
+-- The fourth argument is reserved for existing callers; files stay local until server read-back is supported.
+local function upload_to_anytype(file_path, source_url, content_from_id, _, note, media_type, caption, attempt_id)
     local notification_key = file_path and ('upload:' .. file_path) or nil
-    if delete_after == nil then
-        delete_after = true
-    end
-
-    msg.info(string.format(
-        "upload_to_anytype called: file_path=%s, source_url=%s, content_from_id=%s, delete_after=%s, note=%s, media_type=%s, caption=%s, attempt_id=%s",
-        tostring(file_path), tostring(source_url), tostring(content_from_id), tostring(delete_after),
-        tostring(note), tostring(media_type), tostring(caption), tostring(attempt_id)
-    ))
-
     if not file_path or file_path == "" then
         msg.error("Anytype upload failed: no file path specified")
         h.notify_error("Anytype upload failed: no file path specified", "error", 4, nil, notification_key)
@@ -123,7 +82,7 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
     end
 
     local cfg = get_config()
-    local endpoint, api_key, space_id = resolve_anytype_config(cfg)
+    local space_id = resolve_space_id(cfg)
 
     -- Resolve title / clip_name
     local clip_name = caption
@@ -183,192 +142,21 @@ local function upload_to_anytype(file_path, source_url, content_from_id, delete_
 
     msg.info("Attempting upload via Thaumcraft daemon: " .. thaumcraft_url)
     h.notify("Uploading media via Thaumcraft daemon...", "info", 9999, nil, notification_key)
-    local ok_daemon, daemon_out, status_daemon = execute_request(daemon_cmd, thaumcraft_url, file_path, "thaumcraft media capture", notification_key)
-    if ok_daemon and status_daemon == 200 then
-        local job_id = daemon_out:match('"jobId"%s*:%s*"([^"]+)"')
-        local object_id = daemon_out:match('"objectId"%s*:%s*"([^"]+)"')
-        msg.info(string.format("Thaumcraft capture completed: jobId=%s, objectId=%s", job_id or "unknown", object_id or "unknown"))
-        local link = string.format("anytype://object?objectId=%s&spaceId=%s", object_id or "", space_id or "")
-        p.clipboard.copy(link)
-        h.notify(string.format("Captured to Anytype via Thaumcraft! Object ID: %s", (object_id and object_id:sub(1, 16) or "created")), "info", 5, link, notification_key)
-        if delete_after then
-            local deleted, err = os.remove(file_path)
-            if not deleted then
-                msg.error("Failed to delete local file: " .. (err or ""))
-            end
-        end
-        return true, object_id, link
-    end
-    msg.info("Thaumcraft daemon capture endpoint not reachable or returned error; falling back to direct Anytype API v2.")
+    local ok, body = execute_request(daemon_cmd, thaumcraft_url, file_path, "thaumcraft media capture", notification_key)
+    if not ok then return false end
 
-    -- Clean refusal if credentials are not configured
-    if api_key == '' or space_id == '' then
-        local missing = {}
-        if api_key == '' then
-            table.insert(missing, "anytype_api_key (or ANYTYPE_API_KEY/ANYTYPE_APP_KEY)")
-        end
-        if space_id == '' then
-            table.insert(missing, "anytype_space_id (or ANYTYPE_SPACE_ID)")
-        end
-        local err_msg = "Anytype config missing: set " .. table.concat(missing, " and ")
-        err_msg = err_msg .. string.format("\nFile kept: %s", file_path)
-        msg.error(err_msg)
-        h.notify_error(err_msg, "error", 6, nil, notification_key)
+    local result = utils.parse_json(body)
+    local object_id = type(result) == 'table' and result.objectId
+    if type(object_id) ~= 'string' or not object_id:match('%S') or result.status ~= 'completed' then
+        h.notify_error('Thaumcraft did not confirm a completed capture.\nFile kept: ' .. file_path,
+            'error', 6, nil, notification_key)
         return false
     end
 
-    log_endpoint_once(endpoint)
-    h.notify("Uploading to Anytype via REST API...", "info", 9999, nil, notification_key)
-
-    local headers = {
-        "-H", "Authorization: Bearer " .. api_key,
-        "-H", "Anytype-Version: " .. (cfg.anytype_version or "2025-11-08"),
-    }
-
-    -- Step 1: Upload file to v2 API
-    local upload_url = string.format("%s/v2/spaces/%s/files", endpoint, space_id)
-    local upload_cmd = {
-        p.curl_exe, "-s", "-S",
-        "-w", "\n%{http_code}",
-        "-X", "POST",
-        upload_url,
-    }
-    for _, header in ipairs(headers) do
-        table.insert(upload_cmd, header)
-    end
-    table.insert(upload_cmd, "-F")
-    table.insert(upload_cmd, "file=@" .. file_path)
-
-    local ok_upload, upload_out, _ = execute_request(upload_cmd, endpoint, file_path, "file upload", notification_key)
-    if not ok_upload then
-        return false
-    end
-
-    local file_id = upload_out:match('"file_id"%s*:%s*"([^"]+)"')
-        or upload_out:match('"id"%s*:%s*"([^"]+)"')
-    if not file_id then
-        local err_msg = string.format("Anytype file upload failed: invalid response\nFile kept: %s", file_path)
-        msg.error(string.format("Anytype file upload invalid response: %s", upload_out))
-        h.notify_error(err_msg, "error", 6, nil, notification_key)
-        return false
-    end
-
-    msg.info("Anytype file uploaded, file_id: " .. file_id)
-
-    -- Step 2: Create Clip object with v2 API (NOT Bookmark!)
-    local objects_url = string.format("%s/v2/spaces/%s/objects", endpoint, space_id)
-
-    local properties = {}
-    if source_url and source_url ~= "" then
-        properties.source = source_url
-    end
-    if file_id then
-        properties.files = { file_id }
-    end
-    if content_from_id and content_from_id ~= "" then
-        properties.content_from = content_from_id
-    end
-
-    local markdown_body = ""
-    if note and note ~= "" then
-        markdown_body = "## Notes\n\n" .. note .. "\n\n"
-    end
-
-    local obj_body_table = {
-        type = "clip",
-        name = clip_name,
-        properties = properties,
-    }
-    if markdown_body ~= "" then
-        obj_body_table.markdown = markdown_body
-    end
-
-    local obj_body = utils.format_json(obj_body_table)
-
-    local create_cmd = {
-        p.curl_exe, "-s", "-S",
-        "-w", "\n%{http_code}",
-        "-X", "POST",
-        objects_url,
-    }
-    for _, header in ipairs(headers) do
-        table.insert(create_cmd, header)
-    end
-    table.insert(create_cmd, "-H")
-    table.insert(create_cmd, "Content-Type: application/json")
-    table.insert(create_cmd, "-d")
-    table.insert(create_cmd, obj_body)
-
-    local ok_create, create_out, status_create = execute_request(create_cmd, endpoint, file_path, "object creation", notification_key)
-    if not ok_create then
-        return false
-    end
-
-    local object_id = create_out:match('"id"%s*:%s*"([^"]+)"')
-        or create_out:match('"object_id"%s*:%s*"([^"]+)"')
-    if not object_id then
-        local err_msg = string.format("Anytype Clip creation failed: invalid response\nFile kept: %s", file_path)
-        msg.error(string.format("Anytype Clip creation invalid response: %s", create_out))
-        h.notify_error(err_msg, "error", 6, nil, notification_key)
-        return false
-    end
-
-    msg.info("Anytype Clip object created, object_id: " .. object_id)
-
-    -- Step 3: Patch object with Content From relation if provided and not yet accepted in create
-    if content_from_id and content_from_id ~= "" then
-        local patch_url = string.format("%s/v2/spaces/%s/objects/%s", endpoint, space_id, object_id)
-        local patch_body = utils.format_json({
-            ops = {
-                {
-                    op = "set_properties",
-                    set = {
-                        content_from = content_from_id,
-                        bafyreicpilm7gqo5day5uthmntj5iesdu6ynk4zj54gxotimtwbmyds534 = content_from_id,
-                    },
-                },
-            },
-        })
-
-        local patch_cmd = {
-            p.curl_exe, "-s", "-S",
-            "-w", "\n%{http_code}",
-            "-X", "PATCH",
-            patch_url,
-        }
-        for _, header in ipairs(headers) do
-            table.insert(patch_cmd, header)
-        end
-        table.insert(patch_cmd, "-H")
-        table.insert(patch_cmd, "Content-Type: application/json")
-        table.insert(patch_cmd, "-d")
-        table.insert(patch_cmd, patch_body)
-
-        local patch_r = h.subprocess(patch_cmd)
-        if patch_r.status ~= 0 then
-            msg.warn("Anytype object patch failed (content_from): " .. (patch_r.stderr or ""))
-        else
-            msg.info("Anytype Clip patched with content_from: " .. content_from_id)
-        end
-    end
-
-    -- Copy link to clipboard
-    local link = string.format("anytype://object?objectId=%s&spaceId=%s", object_id, space_id)
-    local cb = p.clipboard.copy(link)
-    if cb and cb.status ~= 0 then
-        h.notify("Uploaded to Anytype!\nFailed to copy link to clipboard.", "warn", 4, link, notification_key)
-    else
-        h.notify("Uploaded to Anytype!\nLink copied to clipboard.", "info", 4, link, notification_key)
-    end
-
-    -- Delete local file only on complete success
-    if delete_after then
-        local deleted, err = os.remove(file_path)
-        if not deleted then
-            msg.error("Failed to delete local file: " .. (err or ""))
-        end
-    end
-
+    local link = string.format('anytype://object?objectId=%s&spaceId=%s', object_id, space_id or '')
+    p.clipboard.copy(link)
+    h.notify('Thaumcraft reported capture complete.\nFile kept: ' .. file_path, 'info', 5, link, notification_key)
+    -- The daemon does not yet certify Clip and metadata read-back; even generated media stays local.
     return true, object_id, link
 end
 
@@ -419,7 +207,6 @@ if mp.add_key_binding then
     mp.add_key_binding("u", "anytype_upload", upload_current_file)
 end
 
-anytype_upload.resolve_anytype_config = resolve_anytype_config
 anytype_upload.upload_to_anytype = upload_to_anytype
 anytype_upload.search_sources = search_sources
 anytype_upload.parse_curl_output = parse_curl_output
@@ -444,20 +231,45 @@ anytype_upload.run_tests = function()
     h.assert_equals(sources[1].id, "src_1")
     h.assert_equals(sources[1].name, "Haderoth")
 
+    local complete = '{"jobId":"job_1","status":"completed","objectId":"obj_clip_123"}'
+    local processing = '{"status":"processing","objectId":"partial"}'
+
     -- 3. Test upload_to_anytype via Thaumcraft endpoint (mocked)
     h.subprocess = function(cmd)
-        return { status = 0, stdout = '{"jobId":"job_1","objectId":"obj_clip_123"}\n200', stderr = '' }
+        return { status = 0, stdout = '{"jobId":"job_1","status":"completed","objectId":"obj_clip_123"}\n200', stderr = '' }
     end
     local ok, obj_id = upload_to_anytype("sample.mp4", "https://youtube.com/watch?v=123", "src_1", false, "Test note", "video", "Test clip", "attempt_1")
     h.assert_equals(ok, true)
     h.assert_equals(obj_id, "obj_clip_123")
 
-    -- 4. Test upload_to_anytype failure retains file
-    h.subprocess = function(cmd)
-        return { status = 1, stdout = '{"error":"internal error"}\n500', stderr = 'error' }
+    -- A failing or unverified daemon response must not trigger desktop writes or delete media.
+    local options = require('mp.options')
+    local old_read_options, old_remove = options.read_options, os.remove
+    options.read_options = function(cfg)
+        cfg.anytype_api_key = 'fixture-key'
+        cfg.anytype_space_id = 'fixture-space'
     end
-    local fail_ok = upload_to_anytype("sample.mp4", nil, nil, false)
-    h.assert_equals(fail_ok, false)
+    local calls, deleted = 0, 0
+    os.remove = function() deleted = deleted + 1; return true end
+    for _, response in ipairs({
+        {status = 0, stdout = '{}\n404'},
+        {status = 0, stdout = '{}\n403'},
+        {status = 0, stdout = '{}\n501'},
+        {status = 7, stdout = '000'},
+        {status = 18, stdout = complete .. '\n200'},
+        {status = 0, stdout = 'malformed\n200'},
+        {status = 0, stdout = '{"status":"processing","objectId":"partial"}\n200'},
+    }) do
+        calls = 0
+        h.subprocess = function() calls = calls + 1; return response end
+        h.assert_equals(upload_to_anytype('sample.mp4'), false)
+        h.assert_equals(calls, 1)
+        h.assert_equals(deleted, 0)
+    end
+    h.subprocess = function() return {status = 0, stdout = complete .. "\n200"} end
+    h.assert_equals(upload_to_anytype("sample.mp4", nil, nil, true), true)
+    h.assert_equals(deleted, 0)
+    options.read_options, os.remove = old_read_options, old_remove
 
     h.subprocess = old_sub
 end

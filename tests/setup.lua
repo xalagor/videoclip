@@ -61,6 +61,7 @@ end
 
 local mp_script_messages = {}
 local mp_last_commandv = {}
+local mp_timers = {}
 
 local mp_stub = {
     _videoclip_test_stub = true,
@@ -91,6 +92,17 @@ local mp_stub = {
     command_native_async = command_native_async,
     commandv = function(...)
         table.insert(mp_last_commandv, { ... })
+    end,
+    add_timeout = function(_, callback)
+        local timer = { callback = callback, killed = false }
+        function timer:kill() self.killed = true end
+        table.insert(mp_timers, timer)
+        return timer
+    end,
+    _run_timers = function()
+        local timers = mp_timers
+        mp_timers = {}
+        for _, timer in ipairs(timers) do if not timer.killed then timer.callback() end end
     end,
     add_forced_key_binding = noop,
     remove_key_binding = noop,
@@ -224,7 +236,13 @@ local mp_utils_stub = {
             end
             return { sources = sources }
         end
-        return {}
+        if str:match('^%b{}$') then
+            return {
+                status = str:match('"status"%s*:%s*"([%w_]+)"'),
+                objectId = str:match('"objectId"%s*:%s*"([%w_%-]+)"'),
+            }
+        end
+        return nil
     end,
     join_path = function(parent, child)
         return parent .. '/' .. child

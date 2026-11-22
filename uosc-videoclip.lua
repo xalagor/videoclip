@@ -108,42 +108,64 @@ function NativePanel:new() return Class.new(self, 'videoclip_panel') end
 function NativePanel:init(id)
     self.rows, self.page, self.opened = {}, 1, false
     Element.init(self, id, { render_order = 1002, ignores_curtain = true })
-    mp.register_script_message(PANEL_REQUEST, function() mp.commandv('script-message', PANEL_READY, '1') end)
-    mp.commandv('script-message', PANEL_READY, '1')
     mp.register_script_message(PANEL, function(json)
         local data = utils.parse_json(json)
         if type(data) ~= 'table' or type(data.rows) ~= 'table' then return end
         self.title, self.rows, self.page = tostring(data.title or 'Videoclip'), data.rows, 1
+        self.menu_type, self.generation = data.menu_type, data.generation
         self.opened, self.enabled = data.open == true, data.open == true
         self:on_display(); request_render()
     end)
+    local function advertise() mp.commandv('script-message', PANEL_READY, '1') end
+    mp.register_script_message(PANEL_REQUEST, advertise)
+    mp.register_event('shutdown', function() mp.commandv('script-message', PANEL_READY, '0') end)
+    advertise()
 end
 function NativePanel:on_display()
-    local s, margin = state.scale, round(14 * state.scale)
-    local w = math.min(round(290 * s), math.max(1, math.floor(display.width * 0.4)))
-    local h = math.min(round(360 * s), math.max(round(70 * s), math.floor(display.height * 0.5)))
+    -- Use the regular uosc Menu's row and font metrics, without opening its modal surface.
+    local s = state.scale
+    local margin = math.min(round(14 * s), math.floor(math.min(display.width, display.height) * 0.05))
+    local max_height = math.max(1, math.floor(display.height * 0.72))
+    local row = math.max(1, math.min(round(options.menu_item_height * s), math.floor(max_height / 3)))
+    local font = math.max(1, round(row * 0.48 * options.font_scale))
+    local footer = math.max(1, round(row * 0.8))
+    local count = math.max(1, #self.rows)
+    if row * (1 + count) <= max_height then footer = 0 end
+    local capacity = math.max(1, math.floor((max_height - row - footer) / row))
+    local w = math.max(1, math.min(round(320 * s), math.floor(display.width * 0.4) - margin))
+    local h = row * (1 + math.min(count, capacity)) + footer
     self:set_coordinates(margin, margin, margin + w, margin + h)
     self.width, self.height = w, h
+    self.row, self.font, self.footer, self.capacity = row, font, footer, capacity
 end
 function NativePanel:render()
     if not self.opened then return end
-    local s, x, y, w, h = state.scale, self.ax, self.ay, self.width, self.height
-    local header, row_h, footer = round(30*s), round(19*s), round(24*s)
-    local capacity = math.max(1, math.floor((h-header-footer)/row_h))
-    local pages = math.max(1, math.ceil(#self.rows/capacity))
+    local x, y, w, h = self.ax, self.ay, self.width, self.height
+    local row_h, font, footer, capacity = self.row, self.font, self.footer, self.capacity
+    local header, hint_font = row_h, math.max(1, font - 1)
+    local padding = math.max(1, math.min(round((row_h - font) * 0.6), math.floor(w / 5)))
+    local pages = math.max(1, math.ceil(#self.rows / capacity))
     self.page = math.max(1, math.min(self.page,pages))
     cursor:zone('primary_down', self, function()
         local mx,my=cursor.x,cursor.y
-        if my >= y+h-footer then
+        if footer > 0 and my >= y+h-footer then
             if mx < x+w/3 then self.page=math.max(1,self.page-1)
             elseif mx >= x+w*2/3 then self.page=math.min(pages,self.page+1)
             else return end
             request_render(); return
         end
         if my < y+header then
-              if mx >= x+w-round(30*s) then self.opened=false; self.enabled=false; mp.commandv('script-message-to','videoclip','panel-closed'); request_render() end
-              return
-          end
+            if mx >= x+w-header then
+                self.opened, self.enabled = false, false
+                if self.menu_type and self.generation then
+                    mp.commandv('script-message-to', 'videoclip', 'menu-closed', self.menu_type, tostring(self.generation))
+                else
+                    mp.commandv('script-message-to', 'videoclip', 'panel-closed')
+                end
+                request_render()
+            end
+            return
+        end
         local row_index=math.floor((my-y-header)/row_h)
         if row_index < 0 or row_index >= capacity then return end
         local row=self.rows[(self.page-1)*capacity+row_index+1]
@@ -151,19 +173,38 @@ function NativePanel:render()
     end)
     local ass=assdraw.ass_new()
     ass:rect(x,y,x+w,y+h,{color=bg,opacity=config.opacity.menu,radius=state.radius})
-    ass:txt(x+round(9*s),y+round(header/2),7,ass_escape(self.title),{size=round(14*s),color=fg,border=options.text_border*s,border_color=bg,clip=string.format('\\clip(%d,%d,%d,%d)',x,y,x+w-round(36*s),y+h)})
-    ass:txt(x+w-round(18*s),y+round(header/2),9,'×',{size=round(13*s),color=fg,border=options.text_border*s,border_color=bg})
-    ass:rect(x,y+h-footer,x+w,y+h,{color=bg,opacity=config.opacity.menu,radius=state.radius})
-    ass:txt(x+round(8*s),y+h-round(footer/2),7,'‹ Prev',{size=round(11*s),color=fg})
-    ass:txt(x+w/2,y+h-round(footer/2),8,string.format('%d/%d',self.page,pages),{size=round(11*s),color=fg})
-    ass:txt(x+w-round(8*s),y+h-round(footer/2),9,'Next ›',{size=round(11*s),color=fg})
-    local first=(self.page-1)*capacity+1
-    for n=first,math.min(#self.rows,first+capacity-1) do
-        local row=self.rows[n]; local yy=y+header+(n-first)*row_h
-        if cursor.x>=x and cursor.x<=x+w and cursor.y>=yy and cursor.y<yy+row_h then ass:rect(x+2,yy,x+w-2,yy+row_h,{color=fg,opacity=0.12,radius=state.radius}) end
-        local title_right = row.hint and (x+w*0.70) or (x+w-round(7*s))
-        ass:txt(x+round(8*s),yy+round(row_h/2),7,ass_escape(tostring(row.title or '')),{size=round(12*s),color=fg,border=options.text_border*s,border_color=bg,clip=string.format('\\clip(%d,%d,%d,%d)',x,y,title_right,yy+row_h)})
-        if row.hint then ass:txt(x+w-round(7*s),yy+round(row_h/2),9,ass_escape(tostring(row.hint)),{size=round(10*s),color=config.color.match,border=options.text_border*s,border_color=bg,clip=string.format('\\clip(%d,%d,%d,%d)',x+w*0.75,yy,x+w,yy+row_h)}) end
+    local header_y = y + round(header / 2)
+    ass:txt(x + padding, header_y, 4, ass_escape(self.title), {
+        size = font, color = fg, bold = true, wrap = 2,
+        clip = string.format('\\clip(%d,%d,%d,%d)', x, y, x + math.max(1, w - header), y + header),
+    })
+    ass:txt(x + w - padding, header_y, 6, '×', {size = font, color = fg})
+    if footer > 0 then
+        local footer_y = y + h - round(footer / 2)
+        ass:txt(x + padding, footer_y, 4, '‹ Prev', {size = hint_font, color = fg})
+        ass:txt(x + w / 2, footer_y, 5, string.format('%d/%d', self.page, pages), {size = hint_font, color = fg})
+        ass:txt(x + w - padding, footer_y, 6, 'Next ›', {size = hint_font, color = fg})
+    end
+    local first = (self.page - 1) * capacity + 1
+    for n = first, math.min(#self.rows, first + capacity - 1) do
+        local row = self.rows[n]
+        local yy = y + header + (n - first) * row_h
+        local center = yy + round(row_h / 2)
+        if cursor.x >= x and cursor.x <= x + w and cursor.y >= yy and cursor.y < yy + row_h then
+            ass:rect(x + 2, yy, x + w - 2, yy + row_h, {color = fg, opacity = 0.12, radius = state.radius})
+        end
+        ass:rect(x + padding, yy, x + w - padding, yy + 1, {color = fg, opacity = 0.08})
+        local title_right = row.hint and round(x + w * 0.75) or x + w - padding
+        ass:txt(x + padding, center, 4, ass_escape(tostring(row.title or '')), {
+            size = font, color = fg, wrap = 2,
+            clip = string.format('\\clip(%d,%d,%d,%d)', x, yy, title_right, yy + row_h),
+        })
+        if row.hint then
+            ass:txt(x + w - padding, center, 6, ass_escape(tostring(row.hint)), {
+                size = hint_font, color = fg, opacity = 0.6, wrap = 2,
+                clip = string.format('\\clip(%d,%d,%d,%d)', title_right, yy, x + w, yy + row_h),
+            })
+        end
     end
     return ass
 end

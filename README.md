@@ -99,9 +99,9 @@ in the preferences dialog and dropping the files there.
 
 </details>
 
-## Native uosc notifications (optional)
+## Native uosc capture panel and notifications
 
-The native notification element requires uosc 5.12.0 and must run inside uosc's Lua runtime; loading it as a separate mpv `--script` will not register an element. With mpv stopped, run from PowerShell:
+The native capture panel and notification elements require uosc 5.12.0 and must run inside uosc's Lua runtime; loading the extension as a separate mpv `--script` does not register them. If `c` reports that the panel is unavailable, update the extension and restart mpv. With mpv stopped, run from PowerShell:
 
 ```powershell
 .\install-uosc-hook.ps1 -UoscDirectory 'C:\Users\<user>\scoop\apps\mpv\current\portable_config\scripts\uosc'
@@ -130,11 +130,8 @@ Copy it to your `script-opts` directory and edit it as needed.
 
 - **Live Configuration**: In portable or Scoop installations of mpv, the live configuration file is at `<mpv_dir>/portable_config/script-opts/videoclip.conf` (e.g. `C:\Users\Xalagor\scoop\persist\mpv\portable_config\script-opts\videoclip.conf`). Any unread config at `%APPDATA%\mpv\script-opts\videoclip.conf` is ignored.
 - **Repository Junction**: The script directory (`…/portable_config/scripts/videoclip`) is deployed as a Windows directory junction pointing directly to the `mpv-videoclip` repository working tree (`C:\Projects\Arcanum\mpv-videoclip`), ensuring changes in the repo are loaded by mpv immediately.
-- **Credential Resolution**: API credentials prefer environment variables first:
-  - `ANYTYPE_API_KEY` (or `ANYTYPE_APP_KEY`): supplies the Anytype bearer API key.
-  - `ANYTYPE_SPACE_ID`: supplies the target space identifier.
-  - If unset in the environment, fallback values in `videoclip.conf` are used.
-- **Endpoint**: The endpoint is determined strictly by the `anytype_api_url` option (defaults to `http://127.0.0.1:31009`). The `ANYTYPE_API_URL` environment variable is intentionally not used.
+- **Capture endpoint**: mpv submits uploads only to Thaumcraft: `thaumcraft_url` defaults to `http://127.0.0.1:31100/api/v1/capture/media`. The target space comes from `ANYTYPE_SPACE_ID` or `anytype_space_id` in `videoclip.conf`.
+- **Desktop API**: Port 31009 is the desktop API, not a capture fallback. mpv does not send desktop credentials or attempt direct v2 writes. Failed and incomplete submissions keep the local file. Files are retained even when the daemon reports completion, until Clip and metadata read-back is supported.
 
 ### Repository & Remotes
 
@@ -167,8 +164,8 @@ Alt+c   script-binding videoclip/videoclip-annotate
 
 ### uosc Integration & Annotation
 
-- **Compatibility**: Capture, preferences and annotation menus require uosc's Menu API (verified with uosc 5.12.0). The optional native notification extension has its own version-checked installer below.
-- **Native menus**: `c` opens a real uosc menu, not a separately drawn panel. uosc owns its layout, scrolling, selection, font, scale and theme. Navigate with arrows/Enter or the mouse; Escape closes the menu. Timing and capture shortcuts remain available while the capture menu is open. Preferences use native value rows and a Back action.
+- **Compatibility**: The capture and preferences panels require the version-checked native uosc extension above. Annotation uses uosc's separate Menu API.
+- **Capture panel**: `c` opens the compact left-side panel without pausing playback. Click a row or use its displayed shortcut; `p` opens preferences, `q` returns from preferences, and `Esc` or the mouse close button closes the panel and releases its shortcuts.
 - **Draft Workflow**: `Alt+c` (or pressing `Alt+c` within the videoclip menu) invokes the uosc Menu API for draft capture metadata editing (title, notes, and Content From object linking).
 
 
@@ -200,3 +197,7 @@ Run tests inside a real mpv instance with a local media file:
 ```bash
 VIDEOCLIP_TEST=TRUE mpv --msg-level=all=no,videoclip=warn "/path/to/video.mkv"
 ```
+
+### Pending screenshots and explicit upload
+
+Menu and `videoclip-screenshot` captures (video/subtitles/window) save locally and retain capture-time title, URL and timestamp in a pending draft. Open the main menu and press **u**, or select **Upload pending screenshot [u]**, to submit the newest pending screenshot without recapturing it. This action uses Anytype image ingestion, not the clip upload destination. Missing captures are refused. Failed uploads and canceled annotation retain the saved screenshot and its attempt identity for retry; successful explicit screenshot upload also keeps the local file. The u binding is menu-only and released on close, preferences, annotation or loss of the native panel. Pending drafts are session-local, not restart-persistent. Transport/version compatibility and deployed runtime acceptance remain separate gates; no live upload was performed in fixture tests.
